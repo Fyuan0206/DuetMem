@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from duetmem import DuetMem, PostgresStore, render
 from .protocol import (
-    ARCHIVE, DATASET, JUDGE, JUDGE_SHA, RAW_SOURCE, coverage, evidence_from,
+    ARCHIVE, DATASET, JUDGE, JUDGE_SHA, QUESTION_TYPES, RAW_SOURCE, coverage, evidence_from,
     fact_from, file_hash, fingerprint, index_unique, json_text, load_archive,
     metrics, parse_time, read_jsonl, serialize, write_json, write_jsonl,
 )
@@ -38,7 +38,7 @@ def implementation_hash():
 
 def answer_messages(snapshot, context):
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content":
-        f"Question date: {snapshot['as_of']}\nQuestion: {snapshot['question']}\n\nMemory:\n{context}"}]
+        f"Question date: {snapshot.get('asked_at', snapshot['as_of'])}\nQuestion: {snapshot['question']}\n\nMemory:\n{context}"}]
 
 
 def tokenizer_counter(path):
@@ -136,16 +136,30 @@ def load_inputs(directory):
         expected = original.pop("candidate_hash")
         if fingerprint(original) != expected:
             raise ValueError(f"Changed frozen input: {row['question_id']}")
+        if row.get("candidate_source", "legacy") not in {"legacy", "native", "raw_archive"}:
+            raise ValueError("Unknown frozen candidate source")
+    if len({row.get("candidate_source", "legacy") for row in rows}) > 1:
+        raise ValueError("Use a separate frozen input directory for each candidate source")
     return rows
 
 
 def freeze(args):
-    pairs = load_archive(args.dataset, args.archive)
+    ids = json.loads(args.question_ids.read_text(encoding="utf-8")) if args.question_ids else None
+    if ids is not None and (not isinstance(ids, list) or any(not isinstance(qid, str) for qid in ids)):
+        raise ValueError("--question-ids must be a JSON array of question IDs")
+    expected = 78 if args.question_types == ["knowledge-update"] and ids is None else None
+    pairs = load_archive(args.dataset, args.archive, expected,
+                         question_types=args.question_types, question_ids=ids,
+                         native_candidates=args.native_candidates, visibility=args.visibility)
     output = output_dir(args.output, {
         "stage": "freeze", "dataset_sha256": file_hash(args.dataset),
-        "archive_sha256": file_hash(args.archive), "questions": len(pairs),
+        "archive_sha256": file_hash(args.archive) if not args.native_candidates else None,
+        "native_candidates_sha256": file_hash(args.native_candidates) if args.native_candidates else None,
+        "candidate_source": "native" if args.native_candidates else "raw_archive",
+        "question_types": args.question_types, "question_ids": ids, "visibility": args.visibility,
+        "questions": len(pairs),
         "raw_source": RAW_SOURCE, "end_turn": "exclusive",
-        "scope": "78 original knowledge-update questions; deduplicated replay control",
+        "scope": "selected original questions; frozen-evidence replay control",
     })
     write_jsonl(output / "inputs.jsonl", [pair[0] for pair in pairs])
     write_jsonl(output / "labels.jsonl", [pair[1] for pair in pairs])
@@ -178,7 +192,7 @@ def extract(args):
     count = tokenizer_counter(args.tokenizer)
     snapshots = load_inputs(args.inputs)
     manifest = {"stage": "extract", "inputs_sha256": file_hash(Path(args.inputs) / "inputs.jsonl"),
-                "limit": args.limit, **model_manifest(args)}
+                "limit": args.limit, "include_procedures": False, **model_manifest(args)}
     output = output_dir(args.output, manifest, args.resume)
     client = Client(output, count, args.context_limit, args.max_output, args.retries)
     store = PostgresStore(dsn)
@@ -196,9 +210,10 @@ def extract(args):
             [{"role": "user", "content": prompt}], qid, "extract"))
         candidates = [evidence_from(entry) for entry in snapshot["candidates"]]
         candidates.sort(key=lambda e: (e.recorded_at, e.session_id, int(e.turn_id)))
-        report = memory.ingest(bank, candidates)
+        report = memory.ingest(bank, candidates, include_procedures=False)
         observations = store.observations(bank)
         row = {"question_id": qid, "candidate_hash": snapshot["candidate_hash"], "bank_id": bank,
+               "candidate_source": snapshot.get("candidate_source", "legacy"),
                "claims": [serialize(item.claim) for item in observations],
                "versions": [serialize(item) for item in store.fact_versions(bank)],
                "observation_sources": [{"id": item.id, "event_id": item.event_id, "source": item.source}
@@ -223,20 +238,51 @@ def parse_answer(text, allowed):
     return value
 
 
-def prepare(snapshot, claims, arm, count, budget, query_spec=None):
+def validate_cached_claims(snapshot, shared):
+    if shared.get("candidate_hash") != snapshot["candidate_hash"]:
+        raise ValueError(f"Missing claims or different frozen candidates: {snapshot['question_id']}")
+    source = snapshot.get("candidate_source", "legacy")
+    if shared.get("candidate_source", source) != source:
+        raise ValueError(f"Claims belong to a different candidate source: {snapshot['question_id']}")
+
+
+def resolve_query_spec(snapshot, query_spec=None, mode="none"):
+    spec = dict(query_spec or {})
+    provenance = spec.pop("provenance", None)
+    allowed = {"subject", "attribute", "kind", "context", "query_object", "target_at"}
+    if set(spec) - allowed:
+        raise ValueError("Query specs permit selector fields/target_at/provenance only")
+    if mode not in {"none", "automatic"}:
+        raise ValueError("Unknown query-plan mode")
+    if not query_spec and mode == "automatic":
+        from duetmem.memory.query import plan_query
+        plan = plan_query(snapshot["question"], asked_at=parse_time(snapshot.get("asked_at", snapshot["as_of"])))
+        details = serialize(plan)
+        spec = {key: details[key] for key in ("target_at", "context", "query_object") if details.get(key) is not None}
+        provenance = {"kind": "automatic", "planner": "duetmem.memory.query.plan_query"}
+    else:
+        details = dict(spec)
+        provenance = provenance or {"kind": "manual" if query_spec else "none"}
+    if not isinstance(provenance, dict) or provenance.get("kind") not in {"manual", "automatic", "none"}:
+        raise ValueError("Query provenance.kind must be manual, automatic or none")
+    target = parse_time(spec.pop("target_at", snapshot.get("target_at", snapshot["as_of"])))
+    return spec, target, {"provenance": provenance, "plan": details,
+                          "applied_target_at": target.isoformat(),
+                          "note": "Frozen candidates are not re-retrieved for subqueries or time_range"}
+
+
+def prepare(snapshot, claims, arm, count, budget, query_spec=None, *, query_plan="none"):
     candidates = [evidence_from(value) for value in snapshot["candidates"]]
     fields = claims.get("claims", ()) if arm == "latest" else claims.get("versions", claims.get("claims", ()))
     facts = [fact_from(value) for value in fields] if arm != "raw" else []
     allowed = {item.id for item in candidates}
     if any(not set(fact.evidence_ids) <= allowed for fact in facts):
         raise ValueError("A claim depends on evidence outside frozen candidates")
-    spec = query_spec or {}
-    if set(spec) - {"subject", "attribute", "kind", "context", "query_object"}:
-        raise ValueError("Query specs permit selector fields only; do not alter frozen query/cutoff")
+    spec, target, _ = resolve_query_spec(snapshot, query_spec, query_plan)
     memory = DuetMem(None, count_tokens=lambda text: count(answer_messages(snapshot, text)))
     recalled = memory.recall_from_candidates(
         "frozen-" + snapshot["question_id"], snapshot["question"], candidates, facts,
-        as_of=parse_time(snapshot["as_of"]), knowledge_cutoff=parse_time(snapshot["knowledge_cutoff"]),
+        as_of=target, knowledge_cutoff=parse_time(snapshot["knowledge_cutoff"]),
         token_budget=budget, arm=arm, **spec,
     )
     context = render(recalled)
@@ -267,7 +313,7 @@ def run(args):
                 "inputs_sha256": file_hash(Path(args.inputs) / "inputs.jsonl"),
                 "claims_sha256": file_hash(args.claims) if args.claims else None,
                 "query_specs_sha256": file_hash(args.query_specs) if args.query_specs else None,
-                "selector_fields": "manual" if args.query_specs else "none",
+                "selector_fields": "supplied" if args.query_specs else args.query_plan,
                 "context_limit": args.context_limit, "max_output": args.max_output,
                 "limit": args.limit, "answer_template_hash": fingerprint(SYSTEM), **model}
     manifest["implementation_hash"] = implementation_hash()
@@ -285,18 +331,24 @@ def run(args):
         if checkpoint.exists():
             continue
         shared = claims.get(qid, {})
-        if args.arm != "raw" and shared.get("candidate_hash") != snapshot["candidate_hash"]:
-            raise ValueError(f"Missing claims or different frozen candidates: {qid}")
+        candidate_source = snapshot.get("candidate_source", "legacy")
+        if args.arm != "raw":
+            validate_cached_claims(snapshot, shared)
         spec = {k: v for k, v in specs.get(qid, {}).items() if k != "question_id"}
+        _, _, plan = resolve_query_spec(snapshot, spec, args.query_plan)
         recalled, messages, actual = prepare(snapshot, shared, args.arm, count,
-                                             args.context_limit - args.max_output, spec)
+                                             args.context_limit - args.max_output, spec, query_plan=args.query_plan)
         row = {"question_id": qid, "question": snapshot["question"],
                "base_question_id": snapshot["base_question_id"], "arm": args.arm,
                "candidate_hash": snapshot["candidate_hash"], "prediction": None,
+               "candidate_source": candidate_source, "query_hash": snapshot.get("query_hash"),
+               "query_plan": plan, "selection_plan_hash": fingerprint(plan),
                "answer_protocol_hash": answer_protocol_hash, "claims_hash": manifest["claims_sha256"],
                "input_tokens": actual if not args.byte_count else None,
                "input_bytes": actual if args.byte_count else None,
                "included_evidence_ids": [e.id for e in recalled.evidence],
+               "candidate_evidence_ids": [e["id"] for e in snapshot["candidates"]],
+               "candidate_session_ids": list(dict.fromkeys(e["session_id"] for e in snapshot["candidates"])),
                "included_session_ids": list(dict.fromkeys(e.session_id for e in recalled.evidence)),
                "selected_facts": [serialize(f) for f in recalled.facts],
                "unsupported": list(recalled.unsupported),
@@ -365,6 +417,10 @@ def main(argv=None):
     frozen = sub.add_parser("freeze", help="Offline replay of 78 original questions")
     frozen.add_argument("--dataset", type=Path, default=DATASET)
     frozen.add_argument("--archive", type=Path, default=ARCHIVE)
+    frozen.add_argument("--native-candidates", type=Path, help="Ranked original Evidence exported from native recall")
+    frozen.add_argument("--question-types", nargs="+", choices=QUESTION_TYPES, default=["knowledge-update"])
+    frozen.add_argument("--question-ids", type=Path, help="Optional JSON array selecting a diagnostic cohort")
+    frozen.add_argument("--visibility", choices=("exact", "day-end"), default="exact")
     frozen.add_argument("--output", type=Path, required=True)
     frozen.set_defaults(handler=freeze)
     for name, handler in (("extract", extract), ("run", run), ("score", score)):
@@ -383,6 +439,7 @@ def main(argv=None):
             command.add_argument("--arm", choices=("raw", "latest", "duetmem"), required=True)
             command.add_argument("--claims", type=Path)
             command.add_argument("--query-specs", type=Path)
+            command.add_argument("--query-plan", choices=("none", "automatic"), default="automatic")
             command.add_argument("--prepare-only", action="store_true")
             command.add_argument("--byte-count", action="store_true")
         if name == "score":
@@ -397,7 +454,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if hasattr(args, "context_limit") and (args.max_output < 1 or args.context_limit <= args.max_output or args.retries < 1):
         parser.error("Require 0 < max-output < context-limit and retries >= 1")
-    if hasattr(args, "limit") and not 1 <= args.limit <= 78:
-        parser.error("limit must be between 1 and 78")
+    if hasattr(args, "limit") and not 1 <= args.limit <= 500:
+        parser.error("limit must be between 1 and 500; default is 78")
     args.handler(args)
     return 0

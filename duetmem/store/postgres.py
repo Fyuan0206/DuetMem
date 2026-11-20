@@ -788,7 +788,7 @@ class PostgresStore:
 
         The entity route follows names the query mentions and names shared
         with the best direct matches. The time route applies when the query
-        asks about a period. Ties go to events nearest as_of.
+        asks about a period. as_of is the time by which an event was known.
         """
         if type(limit) is not int or limit < 0:
             raise ValueError("Event search limit must be a nonnegative integer")
@@ -803,8 +803,9 @@ class PostgresStore:
                 """
                 SELECT DISTINCT lower(name) AS name
                 FROM duetmem_events, unnest(entities) AS name WHERE bank_id = %s
+                    AND (%s::timestamptz IS NULL OR recorded_at <= %s)
                 """,
-                (bank_id,),
+                (bank_id, as_of, as_of),
             ).fetchall() if "entity" in routes else ()
             # A Latin name must stand as a whole word. Chinese has no word breaks.
             mentioned = [
@@ -823,7 +824,7 @@ class PostgresStore:
                         COALESCE(occurred_at, recorded_at) AS happened
                     FROM duetmem_events, params
                     WHERE bank_id = %s
-                        AND (as_of IS NULL OR COALESCE(occurred_at, recorded_at) <= as_of)
+                        AND (as_of IS NULL OR recorded_at <= as_of)
                 ), by_keyword AS (
                     SELECT id, row_number() OVER (
                         ORDER BY ts_rank_cd(keywords, terms) DESC, id
@@ -939,7 +940,7 @@ class PostgresStore:
                     ) AS position
                     FROM duetmem_evidence, params
                     WHERE bank_id = bank AND keywords @@ terms
-                        AND (as_of IS NULL OR COALESCE(occurred_at, recorded_at) <= as_of)
+                        AND (as_of IS NULL OR recorded_at <= as_of)
                     ORDER BY position LIMIT %s
                 ), by_vector AS (
                     SELECT id, row_number() OVER (
@@ -947,7 +948,7 @@ class PostgresStore:
                     ) AS position
                     FROM duetmem_evidence, params
                     WHERE bank_id = bank AND embedding IS NOT NULL AND query_vector IS NOT NULL
-                        AND (as_of IS NULL OR COALESCE(occurred_at, recorded_at) <= as_of)
+                        AND (as_of IS NULL OR recorded_at <= as_of)
                     ORDER BY position LIMIT %s
                 ), scores AS (
                     SELECT id AS evidence_id, sum(1.0 / (60 + position)) AS score

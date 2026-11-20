@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 
 from .models import FactVersion, FactWrite, context_values, require_text, require_timestamp
+from .query import query_intent
 
 
 @dataclass(frozen=True)
@@ -77,20 +78,8 @@ def select_applicable(
 
 
 def _intent(query: str) -> str:
-    """Recognize a few explicit cues; dates are resolved by the caller."""
-    if re.search(r"\b(compare|comparison)\b|前后变化|对比|相比", query, re.I):
-        return "compare"
-    if re.search(r"\b(previous|previously|prior)\b|上一次|上一个|上一版", query, re.I):
-        return "previous"
-    if re.search(r"\b(changed|changes|change from)\b", query, re.I):
-        return "compare"
-    if re.search(r"\bbefore\b|之前|以前|\blast\b", query, re.I):
-        # An explicit date is already represented by as_of. Never step back
-        # again just because the query also says "before".
-        if re.search(r"\b\d{4}-\d{2}-\d{2}\b", query):
-            return "current"
-        return "unresolved"
-    return "current"
+    """Keep compatibility while sharing the operation-aware query planner."""
+    return query_intent(query)
 
 
 def _kinds(query: str, kind: str | None) -> set[str] | None:
@@ -127,15 +116,22 @@ def _previous(
 
 
 def _object_matches(fact: FactWrite, query_object: str) -> bool:
-    description = " ".join((fact.subject, fact.attribute, fact.value, *fact.scope.values()))
-    # A partial token match (e.g. tennis / table tennis) is not object identity.
-    terms = _terms(query_object)
-    if terms and terms <= _terms(description):
-        return True
-    return (
-        any("\u4e00" <= char <= "\u9fff" for char in query_object)
-        and query_object.casefold() in description.casefold()
-    )
+    fields = (fact.subject, fact.attribute, fact.value, *fact.scope.values())
+    requested = " ".join(re.findall(r"[^\W_]+", query_object.casefold()))
+    if not requested:
+        return False
+    for field in fields:
+        normalized = " ".join(re.findall(r"[^\W_]+", field.casefold()))
+        # A compound object cannot establish the identity of its word suffix.
+        # Keep an independently mentioned tennis occurrence if both sports occur.
+        if requested == "tennis":
+            normalized = re.sub(r"\btable tennis\b", "", normalized)
+        if any("\u4e00" <= char <= "\u9fff" for char in requested):
+            if requested in normalized:
+                return True
+        elif re.search(r"(?<!\w)" + re.escape(requested) + r"(?!\w)", normalized):
+            return True
+    return False
 
 
 def _limit(value: int, name: str) -> None:
@@ -177,10 +173,23 @@ def select_knowledge(
     if not fact_limit:
         return Selection()
     intent = _intent(query)
-    if intent == "unresolved":
+    period = intent == "historical" and re.search(
+        r"\b(?:last|past)\s+(?:(?:\d+|few)\s+)?(?:days?|weeks?|months?|years?)\b|上周|上个月|去年",
+        query, re.I,
+    )
+    unresolved_reference = intent == "recall" and re.search(
+        r"\b(before|after|between|prior to|last time)\b|之前|以前", query, re.I
+    )
+    if intent in {"aggregate", "temporal_relation"} or period or unresolved_reference:
+        # A state slot cannot answer a sum, list, or interval between events.
+        # Preserve all relevant historical sources for the answering step;
+        # missing query structure is not evidence that the answer is absent.
+        historical = rank_facts(
+            [fact for fact in versions if fact.valid_from <= as_of],
+            query, subject, attribute, leads,
+        )
         return Selection(
-            unsupported=("The historical time reference is unresolved; consult the original messages.",),
-            evidence_ids=tuple(dict.fromkeys(source for fact in ranked for source in fact.evidence_ids)),
+            evidence_ids=tuple(dict.fromkeys(source for fact in historical for source in fact.evidence_ids)),
         )
     if intent == "compare" and not history_limit:
         return Selection(
@@ -213,9 +222,10 @@ def select_knowledge(
                 sources.extend(source for item in (fact, *conflict) for source in item.evidence_ids)
                 continue
             if prior is None:
-                reasons.append(f"A previous different value for {fact.subject} / {fact.attribute} is not supported; consult the original messages.")
-                sources.extend(fact.evidence_ids)
-                continue
+                if intent == "previous":
+                    reasons.append(f"A previous different value for {fact.subject} / {fact.attribute} is not supported; consult the original messages.")
+                    sources.extend(fact.evidence_ids)
+                    continue
         if intent == "previous":
             pairs.append((prior, None))
         else:

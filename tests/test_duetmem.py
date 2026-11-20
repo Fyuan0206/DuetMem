@@ -24,6 +24,7 @@ from duetmem import (
 )
 from duetmem.memory.extract import extraction_prompt, parse_extraction, segment_id, segments
 from duetmem.memory.procedure import assess
+from duetmem.memory.query import plan_query
 from duetmem.memory.revision import decide_update, target_scopes
 
 
@@ -310,6 +311,54 @@ class RecallTests(unittest.TestCase):
         self.assertEqual(result.raw_evidence, (turn,))
         self.assertIn("could not be established", " ".join(result.unsupported))
 
+    def test_two_event_question_keeps_hits_for_each_anchor_and_reports_trace(self):
+        meeting = evidence("meeting", "The team meeting took place on May 27.", MAY_27)
+        workshop = evidence("workshop", "I attended the workshop on May 25.")
+        general = evidence("general", "We have weekly meetings.", MAY_27)
+        question = "How many days before the team meeting did I attend the workshop?"
+        anchors = plan_query(question, asked_at=MAY_29).subqueries
+        self.assertEqual(len(anchors), 2)
+        hits = {anchors[0]: meeting, anchors[1]: workshop, question: general}
+
+        class AnchoredStore(RecallStore):
+            def search_evidence(self, bank_id, query, embedding, limit, *, as_of):
+                self.last_seen = as_of
+                return [hits[query]][:limit]
+
+        store = AnchoredStore([], [], list(hits.values()))
+        trace = {}
+        result = DuetMem(store).recall(
+            "bank", question, asked_at=MAY_29, evidence_limit=2, trace=trace,
+        )
+        self.assertEqual(store.last_seen, MAY_29)
+        self.assertEqual(result.raw_evidence, (meeting, workshop))
+        self.assertEqual(trace["candidates"], (meeting, workshop))
+        self.assertEqual(trace["included_evidence_ids"], ("meeting", "workshop"))
+
+    def test_target_date_is_distinct_from_when_a_fact_was_learned(self):
+        late = evidence("late-note", "My May score was 25:50.", MAY_27)
+        future = evidence("future-note", "I later corrected that score to 24:00.", MAY_29)
+        old = FactVersion("user", "5K score", "25:50", MAY_25, (late.id,), kind="state", valid_to=MAY_25.replace(hour=12))
+        newer = FactVersion("user", "5K score", "24:00", MAY_25.replace(hour=12), (future.id,), kind="state")
+        memory = DuetMem(RecallStore([old, newer], [], [late, future]))
+        recalled = memory.recall(
+            "bank", "What was my 5K score on 2023-05-25?", asked_at=MAY_27,
+            subject="user", attribute="5K score", evidence_limit=0,
+        )
+        self.assertEqual([version.value for version in recalled.facts], ["25:50"])
+        self.assertEqual(recalled.evidence, (late,))
+
+    def test_aggregate_prioritizes_top_hits_from_distinct_sessions(self):
+        first = evidence("first", "I picked up a jacket.")
+        duplicate_session = evidence("second", "The jacket was for winter.")
+        another = replace(evidence("third", "I returned a pair of boots."), session_id="other")
+        hits = (first, duplicate_session, another)
+        result = DuetMem(RecallStore([], [], hits, hits=hits)).recall(
+            "bank", "How many items of clothing did I pick up or return?",
+            asked_at=MAY_29, evidence_limit=2,
+        )
+        self.assertEqual(result.raw_evidence, (first, another))
+
     def test_scoped_update_takes_precedence_and_blocks_stale_policy(self):
         scoped = replace(self.preference, value="DaVinci", scope={"project": "work"})
         result = self.recall(
@@ -525,6 +574,7 @@ class ExtractionTests(unittest.TestCase):
                 claim("e3", "next race", "10K", 3, "goal"),
                 claim("earlier/e1", "editor", "Premiere", 3, "preference"),
             ],
+            "procedures": [],
         })
         found = parse_extraction(reply, self.turns, [known])
         self.assertFalse(found.refused)
@@ -594,6 +644,42 @@ class PostgresTests(unittest.TestCase):
         self.bank = str(uuid4())
         self.store = PostgresStore(self.dsn)
         self.memory = DuetMem(self.store)
+
+    def test_malformed_model_reply_leaves_all_originals_available_for_retry(self):
+        first = evidence("first", "I ran a 5K.")
+        second = replace(evidence("second", "The workshop was useful."), session_id="second")
+        calls = []
+        memory = DuetMem(self.store, complete=lambda prompt: calls.append(prompt) or "{}")
+        with self.assertRaisesRegex(ValueError, "must be present as an array"):
+            memory.ingest(self.bank, (first, second), include_procedures=False)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.store.get_evidence(self.bank, [first.id, second.id]), (first, second))
+        self.assertIsNone(self.store.segment(self.bank, segment_id((first,))))
+        self.assertEqual(self.store.search_evidence(self.bank, "workshop", None, 8), (second,))
+        memory.complete = lambda prompt: '{"events": [], "claims": [], "procedures": []}'
+        self.assertEqual(memory.ingest(self.bank, (first, second), include_procedures=False).segments, 2)
+
+    def test_evidence_visibility_uses_recorded_time_not_occurred_time(self):
+        report = replace(evidence("later-report", "A retrospective workshop report.", MAY_29),
+                         occurred_at=MAY_25)
+        self.memory.retain(self.bank, evidence=[report])
+        self.assertFalse(self.store.search_evidence(self.bank, "workshop", None, 8, as_of=MAY_27))
+        self.assertEqual(self.store.search_evidence(self.bank, "workshop", None, 8, as_of=MAY_29), (report,))
+
+    def test_cached_replay_rebuilds_version_ends_using_only_candidate_evidence(self):
+        from evals.knowledge_update.protocol import serialize
+        from evals.knowledge_update.replay_bank import project_snapshot
+
+        old = evidence("old", "I prefer Premiere.")
+        fresh = evidence("fresh", "I prefer DaVinci now.", MAY_27)
+        for turn, value in ((old, "Premiere"), (fresh, "DaVinci")):
+            self.memory.observe(self.bank, editor_observation(turn, turn.id, value, source="explicit"), evidence=[turn])
+        snapshot = {"question_id": "test", "candidate_source": "native", "candidate_hash": "frozen",
+                    "knowledge_cutoff": MAY_29.isoformat(), "candidates": [serialize(old)]}
+        projected = project_snapshot(self.store, self.store, self.bank, snapshot)
+        self.assertEqual([item["value"] for item in projected["claims"]], ["Premiere"])
+        self.assertEqual([item["valid_to"] for item in projected["versions"]], [None])
+        self.assertEqual([item.value for item in self.store.fact_versions(self.bank)], ["Premiere", "DaVinci"])
 
     def test_out_of_order_updates_preserve_history_and_replay(self):
         old = evidence("old", "My charity 5K personal best is 27:12.")
@@ -934,6 +1020,7 @@ class PostgresTests(unittest.TestCase):
             "recap": {
                 "events": [{"ref": "work-1:1-3/e1", "turns": [1]}],
                 "claims": [{**claim, "event": "work-1:1-3/e1"}],
+                "procedures": [],
             },
             "work-2": {
                 "events": [{
@@ -1101,8 +1188,9 @@ class PostgresTests(unittest.TestCase):
                 "events": [{"ref": "e1", "subject": "user",
                             "summary": "Edited the wedding video in Premiere.", "turns": [1]}],
                 "claims": [stated("editor", "Premiere", event="e1")],
+                "procedures": [],
             },
-            "switch": {"claims": [stated("editor", "DaVinci")]},
+            "switch": {"events": [], "claims": [stated("editor", "DaVinci")], "procedures": []},
             "retell": {
                 "events": [{"ref": "old:1-1/e1", "turns": [1]}],
                 "claims": [
@@ -1110,6 +1198,7 @@ class PostgresTests(unittest.TestCase):
                     stated("5K best", "27:12", valid_from="2022-05-20"),
                     stated("5K best", "25:50"),
                 ],
+                "procedures": [],
             },
         }
 

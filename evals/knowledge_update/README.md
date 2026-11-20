@@ -1,8 +1,10 @@
 # Knowledge-update replay
 
-2026-11-18. First-stage evaluation for 78 original knowledge-update questions from
+2026-11-20. The default remains 78 original knowledge-update questions from
 the workspace's **answer-relevant-session subset** of LongMemEval-S. It compares
 `raw`, `latest`, and `duetmem` using one frozen set of original conversation turns.
+V0.2 also accepts explicit temporal/multi-session cohorts and native candidate
+snapshots for a 2×2 candidate-source × representation replay.
 This is a new replay control, not a reproduction of RAW-RAG's historical 89% score.
 
 Run commands from `ACL2027_认知记忆框架/prototype` with Python 3.11+ and the prototype
@@ -11,7 +13,7 @@ generating bytecode in the source tree. Benchmark data, RAW archives and run
 artifacts are local inputs and are not bundled with the repository. Pass
 `freeze --dataset /path/to/longmemeval_s.json --archive /path/to/final-results.jsonl`
 when outside the original workspace. The archive-dependent test skips when these
-optional files are absent; all eight deterministic fixtures still run.
+optional files are absent or inaccessible; all eight deterministic fixtures still run.
 
 ## Offline checks
 
@@ -31,6 +33,77 @@ it is explicitly **not a token estimator** and cannot be used for model calls.
 
 Offline preparation produces prompts without predictions or judge scores. Use a
 new output directory for each run.
+
+## V0.2 four-cell replay
+
+Freeze both sources using the same dataset, cohort and visibility. This example
+selects all temporal and multi-session questions (266 in the local dataset); pass
+the same `--question-ids cohort.json` JSON array to both commands for a smaller
+diagnostic cohort. The native export must come from a fresh recall trace before
+prompt-budget trimming, rather than from the final evidence already in a prompt.
+
+```powershell
+python -B -m evals.knowledge_update freeze --dataset $dataset --archive $archive --question-types temporal-reasoning multi-session --visibility day-end --output runs/v02-raw-pool
+python -B -m evals.knowledge_update freeze --dataset $dataset --native-candidates runs/native-candidates.jsonl --question-types temporal-reasoning multi-session --visibility day-end --output runs/v02-native-pool
+```
+
+`freeze` defaults to exact question time. `--visibility day-end` explicitly permits
+all messages through 23:59:59.999999 UTC on that day; it does not change the date in
+the answer prompt. Both sources must use the same policy. Native JSONL rows contain
+`question_id`, `question`, optional matching `as_of`/`knowledge_cutoff`, and a ranked
+`candidates` list of serialized original `Evidence`. Every evidence ID, text,
+role, session, turn and timestamp is checked against the dataset. Invented or
+modified text, unavailable turns and mismatched questions are rejected.
+
+The companion `python -m evals.knowledge_update.replay_bank capture` reads existing
+banks using `DUETMEM_SOURCE_DSN` and writes native candidate JSONL. Its `project`
+command reads `--inputs <frozen-directory>` and the same source banks, then writes
+fresh UUID banks under a dedicated `DUETMEM_REPLAY_DSN`, reapplying only cached
+observations supported inside that candidate pool. Neither command calls an LLM;
+source banks remain read-only. See each command's `--help` for required existing
+result paths and capture selection options. Run `project` separately for both
+pools and use each resulting `claims.jsonl` with its matching frozen input.
+Filtering consolidated versions from a global bank is insufficient: their
+confirmation or validity bounds may depend on observations outside the pool.
+
+For a small cohort, put its shared IDs in `runs/cohort.json` and pass the IDs to
+the capture helper in PowerShell. Use the same cohort when freezing both pools.
+
+```powershell
+$ids = Get-Content runs/cohort.json -Raw | ConvertFrom-Json
+$idArgs = foreach ($id in $ids) { '--question-id'; $id }
+python -B -m evals.knowledge_update.replay_bank capture --dataset $dataset --existing-results $v01Results @idArgs --evidence-limit 16 --output runs/native-candidates.jsonl
+python -B -m evals.knowledge_update.replay_bank project --existing-results $v01Results --inputs runs/v02-native-pool --output runs/v02-native-claims/claims.jsonl
+python -B -m evals.knowledge_update.replay_bank project --existing-results $v01Results --inputs runs/v02-raw-pool --output runs/v02-raw-claims/claims.jsonl
+```
+
+Set `$v01Results` to the archived graded JSONL with `bank_id`. Capture defaults
+to keyword retrieval. Supply both local `--embedder` and `--reranker` model
+directories to include vector retrieval and reranking. Match the visibility
+policy used to freeze the pools. Capture recomputes candidates with V0.2 recall
+even when the bank was built by V0.1. The captured render is diagnostic, while
+the answer arms use the shared tokenizer to enforce their precise budget.
+
+For each frozen source, run `raw` and `duetmem` with the same tokenizer, model,
+query plan, template and budget, then score and summarize all four outputs:
+
+```powershell
+python -B -m evals.knowledge_update run --inputs runs/v02-raw-pool --arm raw --limit 266 --tokenizer $tokenizer --output runs/v02-raw-raw
+python -B -m evals.knowledge_update run --inputs runs/v02-raw-pool --claims runs/v02-raw-claims/claims.jsonl --arm duetmem --limit 266 --tokenizer $tokenizer --output runs/v02-raw-duetmem
+# Repeat with v02-native-pool and its own projected claims for the other two cells.
+```
+
+The default `run`/`extract --limit` remains 78; set it explicitly for larger
+cohorts. Offline `--prepare-only --byte-count` can validate all four prompts without
+model or database calls once snapshots and claims exist. It produces no accuracy.
+Every prepared row records source, candidate/query/plan/protocol hashes, candidate
+and retained evidence IDs, selected facts, bundle count and unsupported status.
+Cache reuse requires the exact snapshot hash and candidate source. Two sources may
+have different candidate and claim hashes; arms within one source must share them.
+The report rejects changed query/visibility, effective plan, answering or judging
+protocols and reports four one-factor paired contrasts. It omits diagonal contrasts
+that change both candidate source and representation. Historical 309/500 and 445/500
+scores must not be inserted into these newly controlled replay cells.
 
 ## Candidate fidelity and label isolation
 
@@ -90,7 +163,8 @@ when using these runs for scientific comparison.
 bank per question, using only visible frozen candidate turns in chronological
 order. It saves raw observation claims and confirmed fact versions once, for both
 structured arms, plus observation origins and refused records. No embeddings are
-needed for this fixed-candidate experiment. Banks are retained for inspection; the
+needed for this fixed-candidate experiment. `include_procedures=False` is recorded
+in the extraction manifest: these QA arms do not consume procedures. Banks are retained for inspection; the
 runner never drops them. Failed retries may leave a partial bank; resuming creates
 a new one for an unfinished question. Completed per-question checkpoints are
 reused only when the run manifest matches. `--resume` never overwrites old archives.
@@ -98,7 +172,7 @@ reused only when the run manifest matches. `--resume` never overwrites old archi
 Alternatively supply audited shared claims JSONL:
 
 ```json
-{"question_id":"example","candidate_hash":"hash from inputs.jsonl","claims":[{"subject":"user","attribute":"5K best","kind":"state","value":"25:50","valid_from":"2023-05-27T00:00:00+00:00","scope":{},"evidence_ids":["example:session:0"]}],"versions":[{"subject":"user","attribute":"5K best","kind":"state","value":"25:50","valid_from":"2023-05-27T00:00:00+00:00","valid_to":null,"scope":{},"evidence_ids":["example:session:0"]}]}
+{"question_id":"example","candidate_source":"raw_archive","candidate_hash":"hash from inputs.jsonl","claims":[{"subject":"user","attribute":"5K best","kind":"state","value":"25:50","valid_from":"2023-05-27T00:00:00+00:00","scope":{},"evidence_ids":["example:session:0"]}],"versions":[{"subject":"user","attribute":"5K best","kind":"state","value":"25:50","valid_from":"2023-05-27T00:00:00+00:00","valid_to":null,"scope":{},"evidence_ids":["example:session:0"]}]}
 ```
 
 `latest` consumes raw `claims`, not C's consolidated output. Its weak baseline key
@@ -106,10 +180,19 @@ is `(subject, attribute)`; it ignores `kind` and `scope` and uses maximum eligib
 `valid_from`. DuetMem consumes `versions`. If versions are absent, supplied raw
 claims are treated as accepted facts for selector diagnostics; such a run does
 not evaluate extraction confirmation or independent-support learning. References
-outside the frozen pool are rejected for both arms. Optional `--query-specs`
-JSONL permits `question_id`, `subject`, `attribute`, `kind`, `context`, `query_object`
-only; use the same file for all arms and report these as manually supplied selector
-conditions, separately from unassisted natural-query results.
+outside the frozen pool are rejected for both arms. `run --query-plan automatic`
+is the V0.2 default: the core planner sees only the question and its original date.
+Its target time, context and query object are applied consistently to all arms;
+`raw` retains the full candidate pool, and the weak `latest` selector still ignores
+scope and object. Subqueries and time ranges are logged but cannot change frozen
+candidate retrieval. Use `--query-plan none` for a comparison without this planner.
+Optional `--query-specs` JSONL permits `question_id`, `subject`, `attribute`, `kind`,
+`context`, `query_object`, `target_at` and `provenance` only. A provenance object has
+`kind: manual|automatic|none` and may explain its origin. Use the same file for all
+cells and report manual selector conditions separately from automatic planning.
+Reference answers and benchmark annotations are rejected as query-spec fields.
+Selection target time and evidence availability cutoff remain separate; historical
+targets never change the question date shown to the answerer.
 
 ## Scoring and metrics
 
@@ -127,7 +210,7 @@ unmodified. The method name is
 not passed to the judge. It reports accuracy only for actual graded predictions,
 counts prepared/answered/graded separately, and preserves abstention cases. A
 prepared prompt has no accuracy. Paired wins compare common graded IDs and reject
-different candidate hashes. Annotation coverage, complete sufficient-set coverage
+different candidate hashes within a source. Annotation coverage, complete sufficient-set coverage
 and citation coverage are separate diagnostics. No valid-version accuracy is
 claimed for the 78 original questions without additional version annotations;
 the eight fixtures are reported separately. No confidence interval or causal claim
@@ -140,3 +223,10 @@ Extraction failures and refusal counts must be reviewed before comparing arms.
 The three-arm experiment isolates organization and selection under frozen evidence;
 it does not measure improvements in candidate retrieval, full-history scaling,
 embedding cost, or the original RAW-RAG prompt.
+For the 2×2 experiment, candidate coverage is measured before trimming, retention
+and answer coverage after trimming, and accuracy per selected question category.
+Native-versus-archive contrasts estimate the effect of the captured candidate pools
+under the shared replay protocol; they do not isolate a particular retrieval route.
+Manually audit `_abs` answers and evidence separately before treating judge scores
+as verified abstention behavior. Keep any human correction separate from the
+unchanged unified-v1 scores and record its rationale.

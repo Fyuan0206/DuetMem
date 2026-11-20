@@ -18,7 +18,12 @@ def chat(
     max_tokens: int = 4096,
     timeout: float = 300.0,
 ) -> Callable[[str], str]:
-    """Complete a prompt through an OpenAI-compatible endpoint such as vLLM."""
+    """Complete a prompt through an OpenAI-compatible endpoint such as vLLM.
+
+    Raise ValueError for malformed, empty, or explicitly truncated/filtered
+    responses so ingestion can retry. The string-returning interface does
+    not audit model aliases or usage; evaluation clients do that separately.
+    """
     url = base_url.rstrip("/") + "/chat/completions"
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -34,7 +39,17 @@ def chat(
         request = Request(url, json.dumps(payload).encode("utf-8"), headers)
         with urlopen(request, timeout=timeout) as response:
             reply = json.load(response)
-        return reply["choices"][0]["message"]["content"] or ""
+        try:
+            choice = reply["choices"][0]
+            reason = choice.get("finish_reason")
+            content = choice["message"]["content"]
+        except (KeyError, IndexError, TypeError, AttributeError) as problem:
+            raise ValueError("Chat response has no usable text choice") from problem
+        if reason is not None and reason != "stop":
+            raise ValueError(f"Chat response did not complete normally: {reason}")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("Chat response content must be non-empty text")
+        return content
 
     return complete
 

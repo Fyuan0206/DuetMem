@@ -10,9 +10,11 @@ from .memory import (
     Observation,
     Outcome,
     Policy,
+    QueryPlan,
     Recall,
     Refusal,
     UpdateDecision,
+    plan_query,
     render,
 )
 from .store import ROUTES, PostgresStore
@@ -29,10 +31,12 @@ __all__ = [
     "Observation",
     "Outcome",
     "Policy",
+    "QueryPlan",
     "PostgresStore",
     "ROUTES",
     "Recall",
     "Refusal",
     "UpdateDecision",
+    "plan_query",
     "render",
 ]

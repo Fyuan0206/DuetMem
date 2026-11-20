@@ -15,6 +15,7 @@ from .models import (
     UpdateDecision,
 )
 from .render import render
+from .query import QueryPlan, plan_query
 
 __all__ = [
     "DuetMem",
@@ -28,8 +29,10 @@ __all__ = [
     "Observation",
     "Outcome",
     "Policy",
+    "QueryPlan",
     "Recall",
     "Refusal",
     "UpdateDecision",
+    "plan_query",
     "render",
 ]

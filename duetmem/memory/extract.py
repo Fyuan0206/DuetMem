@@ -16,6 +16,7 @@ from .models import (
     Outcome,
     Policy,
     Refusal,
+    require_text,
 )
 
 
@@ -36,15 +37,12 @@ Reply with one JSON object and nothing else:
      "source": "explicit" or "inferred", "scope": {}, "valid_from": "YYYY-MM-DD" or null,
      "turns": [1]}
   ],
-  "procedures": [
-    {"event": "e1", "policy": null, "kind": "strategy" or "skill", "goal": "...",
-     "conditions": {}, "effects": {}, "steps": ["..."], "recovery": ["..."],
-     "requires": {"subject": "user", "attribute": "...", "value": "...", "kind": "preference"}
-       or null,
-     "environment": {}, "result": "success" | "failure" | "unknown", "turns": [1, 2]}
-  ]
+  "procedures": []
 }
-Use empty lists when the segment adds nothing. "turns" cites the turn numbers above.
+Always include all three arrays, even when empty. Use empty lists when the segment adds nothing.
+"turns" cites the displayed integer turn numbers, starting at 1. Do not use evidence IDs,
+session turn IDs or numbers from earlier segments. Give every new event a distinct "ref";
+claims and procedures may refer to that local ref or to an exact known event ID.
 
 Events
 - Report one event per distinct experience: something the user did or went through, a request
@@ -78,7 +76,18 @@ Claims
 - Report each value once. When the segment gives several values that one attribute held at
   different times, such as an earlier record and a newer one, report every one of them as its
   own claim with the "valid_from" at which it started to hold.
+"""
 
+_PROCEDURE_SCHEMA = """\
+  "procedures": [
+    {"event": "e1", "policy": null, "kind": "strategy" or "skill", "goal": "...",
+     "conditions": {}, "effects": {}, "steps": ["..."], "recovery": ["..."],
+     "requires": {"subject": "user", "attribute": "...", "value": "...", "kind": "preference"}
+       or null,
+     "environment": {}, "result": "success" | "failure" | "unknown", "turns": [1, 2]}
+  ]"""
+
+_PROCEDURE_INSTRUCTIONS = """
 Procedures
 - Report a procedure when the segment shows a reusable way to act for this user. A "strategy"
   decides how to choose, rank, recommend or when to ask. A "skill" is a multi-step process.
@@ -149,11 +158,18 @@ def extraction_prompt(
     hypotheses: Sequence[FactWrite] = (),
     policies: Sequence[Policy] = (),
     refused: Sequence[Refusal] = (),
+    *,
+    include_procedures: bool = True,
 ) -> str:
     """Ask for what the segment adds, showing related memory so that names are reused.
 
     With refused records from an earlier pass, ask only for their corrections.
+    Knowledge-only extraction omits policy context and requires procedures=[].
     """
+    if not segment:
+        raise ValueError("extraction needs at least one evidence turn")
+    if type(include_procedures) is not bool:
+        raise ValueError("include_procedures must be a boolean")
     turns = "\n".join(
         f"[{number}] {item.role}: {item.text}" for number, item in enumerate(segment, 1)
     )
@@ -161,17 +177,26 @@ def extraction_prompt(
         f"- {event.id} | {(event.occurred_at or event.recorded_at).date()} | {event.summary}"
         for event in events
     ) or "(none)"
-    known_policies = "\n".join(
-        f"- {policy.id} | {policy.kind} | {policy.goal} | {_pairs(policy.conditions)} | "
-        + "; ".join(policy.steps)
-        for policy in policies
-    ) or "(none)"
+    policy_context = ""
+    instructions = _INSTRUCTIONS
+    if include_procedures:
+        known_policies = "\n".join(
+            f"- {policy.id} | {policy.kind} | {policy.goal} | {_pairs(policy.conditions)} | "
+            + "; ".join(policy.steps)
+            for policy in policies
+        ) or "(none)"
+        policy_context = f"\nKnown procedures (id | kind | goal | conditions | steps):\n{known_policies}\n"
+        instructions = instructions.replace('  "procedures": []', _PROCEDURE_SCHEMA)
+        instructions += _PROCEDURE_INSTRUCTIONS
+    else:
+        instructions += '\nExtract events and knowledge only. "procedures" must be []. Do not learn or update procedures.\n'
     repair = ""
     if refused:
+        active = [item for item in refused if include_procedures or item.kind != "procedure"]
         rows = "\n".join(
             f"- {item.kind} | {json.dumps(item.record, ensure_ascii=False)} | {item.reason}"
-            for item in refused
-        )
+            for item in active
+        ) or "(none in this extraction mode; return three empty arrays)"
         repair = f"""
 An earlier pass already stored what this segment adds, except for the records below, which were
 refused (kind | record | reason):
@@ -195,10 +220,8 @@ Known knowledge (subject | attribute | kind | scope | value):
 Unconfirmed hypotheses (subject | attribute | kind | scope | value):
 {_claim_rows(hypotheses)}
 
-Known procedures (id | kind | goal | conditions | steps):
-{known_policies}
-
-{_INSTRUCTIONS}{repair}"""
+{policy_context}
+{instructions}{repair}"""
 
 
 def _object(value) -> dict:
@@ -234,10 +257,13 @@ def _time(value, zone: tzinfo) -> datetime | None:
 
 def _cited(item: dict, segment: Sequence[Evidence]) -> list[Evidence]:
     turns = []
+    seen = set()
     for number in _list(item.get("turns")):
         if type(number) is not int or not 1 <= number <= len(segment):
             raise ValueError(f"unknown turn {number!r}")
-        turns.append(segment[number - 1])
+        if number not in seen:
+            seen.add(number)
+            turns.append(segment[number - 1])
     if not turns:
         raise ValueError("cites no turn")
     return turns
@@ -250,18 +276,36 @@ def parse_extraction(
     known_policies: Sequence[Policy] = (),
     number: int = 1,
     repairing: Sequence[Refusal] = (),
+    *,
+    include_procedures: bool = True,
 ) -> Extraction:
     """Read the model's reply for pass number into records.
 
     Malformed records are refused one by one. A pass that repairs refused
     records adds at most as many records of each kind as were refused, so that
     a reply repeating the whole segment cannot store it twice.
+
+    Missing or non-array top-level fields reject the reply for retry. In
+    knowledge-only mode procedures must be empty; earlier procedure refusals
+    stay unresolved until a procedure-enabled repair pass.
     """
+    if not isinstance(reply, str):
+        raise ValueError("extraction reply must be text")
+    if not segment:
+        raise ValueError("extraction needs at least one evidence turn")
+    if type(include_procedures) is not bool:
+        raise ValueError("include_procedures must be a boolean")
     body = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL)
     start, end = body.find("{"), body.rfind("}")
     try:
         data = _object(json.loads(body[start:end + 1]))
-        entries = {name: _list(data.get(name)) for name in ("events", "claims", "procedures")}
+        entries = {}
+        for key in ("events", "claims", "procedures"):
+            if key not in data or not isinstance(data[key], list):
+                raise ValueError(f"{key} must be present as an array")
+            entries[key] = data[key]
+        if not include_procedures and entries["procedures"]:
+            raise ValueError("procedures must be empty when include_procedures is False")
     except ValueError as problem:
         raise ValueError(f"The reply is not the requested JSON object: {problem}") from problem
 
@@ -275,6 +319,8 @@ def parse_extraction(
     known = {event.id: event for event in known_events}
     policy_ids = {policy.id for policy in known_policies}
     events, observations, policies, outcomes, refused = [], [], [], [], []
+    if not include_procedures:
+        refused.extend(item for item in repairing if item.kind == "procedure")
     retold: dict[str, tuple[str, ...]] = {}
     experiences: dict[str, Event] = {}
     reported: dict[str, tuple[str, dict]] = {}
@@ -288,12 +334,17 @@ def parse_extraction(
             item = _object(entry)
             turns = _cited(item, segment)
             sources = tuple(turn.id for turn in turns)
-            ref = str(item.get("ref") or f"e{position}")
+            ref = item.get("ref")
+            if ref is None:
+                ref = f"e{position}"
+            require_text(ref, "event ref")
             if ref in known:
                 retold[ref] = tuple(dict.fromkeys((*retold.get(ref, ()), *sources)))
                 experiences[ref] = known[ref]
                 reported[ref] = ("event", item)
                 continue
+            if ref in experiences:
+                raise ValueError(f"duplicate event reference {ref!r}")
             if allowed is not None and len(events) == allowed["event"]:
                 continue
             event = Event(
@@ -318,7 +369,8 @@ def parse_extraction(
     def experience(item: dict) -> Event | None:
         if item.get("event") is None:
             return None
-        ref = str(item["event"])
+        ref = item["event"]
+        require_text(ref, "event reference")
         if ref not in experiences and ref not in known:
             raise ValueError(f"unknown event {ref!r}")
         return experiences.get(ref) or known[ref]
@@ -361,6 +413,8 @@ def parse_extraction(
             turns = _cited(item, segment)
             origin = experience(item)
             policy_id = item.get("policy")
+            if policy_id is not None:
+                require_text(policy_id, "procedure reference")
             if policy_id is None:
                 requirement = item.get("requires")
                 policy = Policy(

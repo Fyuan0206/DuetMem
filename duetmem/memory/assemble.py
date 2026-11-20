@@ -33,6 +33,7 @@ def assemble(
     unsupported: Sequence[str] = (),
     token_budget: int | None = None,
     count_tokens: Callable[[str], int] = _estimate_tokens,
+    raw_first: int = 0,
 ) -> Recall:
     """Keep complete bundles, compatible records with sources, then raw turns.
 
@@ -48,6 +49,8 @@ def assemble(
     """
     if token_budget is not None and (type(token_budget) is not int or token_budget < 0):
         raise ValueError("token_budget must be a non-negative integer")
+    if type(raw_first) is not int or raw_first < 0:
+        raise ValueError("raw_first must be a non-negative integer")
     bundle_pool = tuple(bundles)
     raw_pool = _unique_evidence(tuple(raw_evidence))
     extra_policy_sources = {
@@ -95,6 +98,14 @@ def assemble(
     def fits(**overrides) -> bool:
         return token_budget is None or count_tokens(render(result(**overrides))) <= token_budget
 
+    # For evidence-heavy queries, preserve leading whole turns before letting
+    # structured records compete for the remaining space.
+    for item in raw_pool[:raw_first]:
+        if fits(raw_evidence=[*kept_raw, item]):
+            kept_raw.append(item)
+        else:
+            dropped += 1
+
     for bundle in bundle_pool:
         current_ids = {item.id for item in bundle.evidence}
         prior_ids = {item.id for item in bundle.prior_evidence}
@@ -141,7 +152,7 @@ def assemble(
 
     # Try to show the uncertainty alongside an original turn. If that pair
     # does not fit, preserve the turn first and retry the messages afterwards.
-    for item in raw_pool:
+    for item in raw_pool[raw_first:]:
         proposed_raw = [*kept_raw, item]
         if not kept_notes and notes and fits(raw_evidence=proposed_raw, unsupported=notes):
             kept_raw.append(item)

@@ -2,6 +2,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import datetime
+from itertools import zip_longest
 
 from .assemble import assemble
 from .extract import extraction_prompt, parse_extraction, segment_id, segments
@@ -22,6 +23,7 @@ from .models import (
     require_timestamp,
 )
 from .procedure import assess
+from .query import plan_query
 from .select import Selection, rank_facts, select_applicable, select_knowledge, select_latest
 from ..store import ROUTES, PostgresStore
 
@@ -68,6 +70,30 @@ def _validate_recall(query: str, as_of: datetime, token_budget: int | None) -> N
     require_timestamp(as_of, "as_of")
     if token_budget is not None and (type(token_budget) is not int or token_budget < 0):
         raise ValueError("token_budget must be a non-negative integer")
+
+
+def _merge_hits(groups: Sequence[Sequence[Evidence]], limit: int) -> tuple[Evidence, ...]:
+    """Interleave anchors before filling with the whole-query hit list."""
+    if limit == 0:
+        return ()
+    ranked = {}
+    for candidates in zip_longest(*groups):
+        for item in candidates:
+            if item is not None:
+                ranked.setdefault(item.id, item)
+            if len(ranked) == limit:
+                return tuple(ranked.values())
+    return tuple(ranked.values())
+
+
+def _spread_sessions(items: Sequence[Evidence]) -> tuple[Evidence, ...]:
+    leaders, remaining = {}, []
+    for item in items:
+        if item.session_id in leaders:
+            remaining.append(item)
+        else:
+            leaders[item.session_id] = item
+    return (*leaders.values(), *remaining)
 
 
 class DuetMem:
@@ -155,15 +181,14 @@ class DuetMem:
         max_chars: int = 3000,
         attempts: int = 2,
         retry_refused: bool = False,
+        include_procedures: bool = True,
     ) -> Ingested:
         """Read conversation turns into events, knowledge and procedures.
 
-        The language model extracts each segment against related memory, and
-        the segment is stored in one transaction. A rerun skips stored
-        segments. A segment whose reply cannot be read raises, so that no
-        turn is silently left out. Records refused from a stored segment stay
-        on file with it, and retry_refused reads such segments again for
-        corrections of those records only.
+        Original turns commit before model calls. Derived records are atomic
+        per segment. A failed extraction leaves its turns searchable and the
+        segment retryable. retry_refused repairs rejected records only.
+        Disable include_procedures for knowledge-only runs in a fresh bank.
         """
         require_text(bank_id, "bank_id")
         if self.complete is None:
@@ -172,14 +197,22 @@ class DuetMem:
             raise ValueError("minimum_support must be an integer of at least two")
         if type(attempts) is not int or attempts < 1:
             raise ValueError("attempts must be a positive integer")
+        if type(include_procedures) is not bool:
+            raise ValueError("include_procedures must be boolean")
+        records = tuple(evidence)
+        partitioned = segments(records, max_chars)
+        if records:
+            self.store.retain(bank_id, records, (), (), {})
         stored, decisions, refused = 0, [], []
-        for segment in segments(tuple(evidence), max_chars):
+        for segment in partitioned:
             name = segment_id(segment)
             state = self.store.segment(bank_id, name)
             if state is None:
                 number, outstanding = 1, ()
             elif retry_refused and state[1]:
                 number, outstanding = state[0] + 1, state[1]
+                if not include_procedures and all(item.kind == "procedure" for item in outstanding):
+                    continue
             else:
                 continue
             text = " ".join(item.text for item in segment)
@@ -187,7 +220,7 @@ class DuetMem:
             related = self.store.search_events(
                 bank_id, text, embedding, 8, routes=frozenset({"keyword", "vector"})
             )
-            procedures = self.store.policies(bank_id)
+            procedures = self.store.policies(bank_id) if include_procedures else ()
             if outstanding:
                 # Corrections refer to what earlier passes stored from this segment.
                 own = self.store.segment_events(bank_id, name)
@@ -204,11 +237,13 @@ class DuetMem:
                 rank_facts(self.store.pending_claims(bank_id), text, None, None, {})[:10],
                 procedures,
                 outstanding,
+                include_procedures=include_procedures,
             )
             for _ in range(attempts):
                 try:
                     extraction = parse_extraction(
-                        self.complete(request), segment, related, procedures, number, outstanding
+                        self.complete(request), segment, related, procedures, number, outstanding,
+                        include_procedures=include_procedures,
                     )
                     break
                 except ValueError as problem:
@@ -289,10 +324,12 @@ class DuetMem:
             )
         else:
             selection = Selection()
+        plan = plan_query(query, asked_at=knowledge_cutoff or as_of)
         return assemble(
             _bundles(selection, sources), tuple(sources.values()),
             unsupported=selection.unsupported, token_budget=token_budget,
             count_tokens=self.count_tokens,
+            raw_first=4 if plan.intent in {"aggregate", "temporal_relation"} else 0,
         )
 
     def recall(
@@ -300,7 +337,8 @@ class DuetMem:
         bank_id: str,
         query: str,
         *,
-        as_of: datetime,
+        as_of: datetime | None = None,
+        asked_at: datetime | None = None,
         context: Mapping[str, str] | None = None,
         goal: str | None = None,
         constraints: Mapping[str, str] | None = None,
@@ -310,7 +348,7 @@ class DuetMem:
         kind: str | None = None,
         query_object: str | None = None,
         time_range: tuple[datetime, datetime] | None = None,
-        evidence_limit: int = 8,
+        evidence_limit: int | None = None,
         fact_limit: int = 8,
         policy_limit: int = 4,
         event_limit: int = 8,
@@ -318,16 +356,29 @@ class DuetMem:
         token_budget: int | None = None,
         routes: frozenset[str] = ROUTES,
         failure_limit: int = 2,
+        trace: dict | None = None,
     ) -> Recall:
         """Select events, facts effective at as_of, usable policies and citing evidence.
 
-        time_range is the period the query asks about. environment gives the
-        current tool versions. evidence_limit caps search hits, and sources of
-        returned records are included in addition. token_budget caps the size
-        of the result as render writes it.
+        asked_at limits what evidence was visible. Explicit as_of overrides
+        the planned effective time. Existing as_of-only calls use it for both
+        times. evidence_limit caps supplementary original turns. trace, when
+        supplied, receives retrieval and assembly details for local diagnosis.
         """
         require_text(bank_id, "bank_id")
-        _validate_recall(query, as_of, token_budget)
+        visible_at = asked_at if asked_at is not None else as_of
+        _validate_recall(query, visible_at, token_budget)
+        if as_of is not None:
+            require_timestamp(as_of, "as_of")
+        plan = plan_query(query, asked_at=visible_at)
+        as_of = as_of if as_of is not None else (plan.target_at or visible_at)
+        complex_query = plan.intent in {"aggregate", "temporal_relation"}
+        if evidence_limit is None:
+            evidence_limit = 16 if complex_query else 8
+        if time_range is None:
+            time_range = plan.time_range
+        if query_object is None:
+            query_object = plan.query_object
         for name, value in (
             ("evidence_limit", evidence_limit), ("fact_limit", fact_limit),
             ("policy_limit", policy_limit), ("event_limit", event_limit),
@@ -344,33 +395,52 @@ class DuetMem:
             if end < start:
                 raise ValueError("time_range must not end before it starts")
         explicit = context_values(constraints) if constraints is not None else {}
-        request = context_values(context) if context is not None else {}
+        request = dict(plan.context or {})
+        if context is not None:
+            request.update(context_values(context))
         request.update(explicit)
         surroundings = context_values(environment) if environment is not None else {}
         searching = query.strip() and (evidence_limit or event_limit)
         embedding = self.embed(query) if self.embed and searching else None
         pool = 4 if self.rerank else 1
+        anchors = plan.subqueries if evidence_limit > 1 else ()
+        anchor_vectors = [(anchor, self.embed(anchor) if self.embed else None) for anchor in anchors]
 
         with self.store.read_snapshot() as store:
             events = self._best(
                 query,
                 store.search_events(
                     bank_id, query, embedding, event_limit * pool,
-                    as_of=as_of, time_range=time_range, routes=routes,
+                    as_of=visible_at, time_range=time_range, routes=routes,
                 ),
                 _event_text, event_limit,
             )
-            matches = self._best(
-                query,
-                store.search_evidence(bank_id, query, embedding, evidence_limit * pool, as_of=as_of),
-                lambda item: item.text, evidence_limit,
-            )
+            sources_by_query = []
+            for terms, vector in (*anchor_vectors, (query, embedding)):
+                limit = min(4, evidence_limit) if terms != query else evidence_limit
+                spread = plan.intent == "aggregate" and terms == query
+                rank_limit = 2 * limit if spread else limit
+                before_rank = tuple(store.search_evidence(
+                    bank_id, terms, vector, max(rank_limit, limit * pool), as_of=visible_at,
+                ))
+                after_rank = self._best(terms, before_rank, lambda item: item.text, rank_limit)
+                selected = _spread_sessions(after_rank)[:limit] if spread else after_rank
+                sources_by_query.append((terms, before_rank, after_rank, selected))
+            matches = _merge_hits([selected for _, _, _, selected in sources_by_query], evidence_limit)
             leads = {item.id: position for position, item in enumerate(matches)}
             for position, event in enumerate(events):
                 for source in event.evidence_ids:
                     leads[source] = min(position, leads.get(source, position))
 
             versions = store.fact_versions(bank_id)
+            if asked_at is not None:
+                source_ids = list(dict.fromkeys(source for fact in versions for source in fact.evidence_ids))
+                visible_ids = {item.id for item in store.get_evidence(bank_id, source_ids)
+                               if item.recorded_at <= visible_at}
+                # SQL calculates ends from successor versions. Recalculate only
+                # after removing versions whose evidence was not yet visible.
+                versions = _versions([replace(fact, valid_to=None) for fact in versions
+                                      if all(source in visible_ids for source in fact.evidence_ids)])
             effective = select_applicable(versions, as_of, request)
             selection = select_knowledge(
                 versions, query, as_of=as_of, context=request, leads=leads,
@@ -397,7 +467,7 @@ class DuetMem:
                         if {fact.value for fact in required} != {requirement.value}:
                             continue
                     applicable.append((policy, required))
-                uses = store.outcomes(bank_id, [policy.id for policy, _ in applicable], as_of)
+                uses = store.outcomes(bank_id, [policy.id for policy, _ in applicable], visible_at)
                 standing = {
                     policy.id: assess(uses.get(policy.id, ()), surroundings, failure_limit)
                     for policy, _ in applicable
@@ -425,15 +495,32 @@ class DuetMem:
                     source_ids.extend(cited)
 
             source_ids.extend(source for event in events for source in event.evidence_ids)
-            sources = store.get_evidence(bank_id, list(dict.fromkeys(source_ids)))
+            sources = tuple(item for item in store.get_evidence(bank_id, list(dict.fromkeys(source_ids)))
+                            if item.recorded_at <= visible_at)
 
         evidence_by_id = {item.id: item for item in (*sources, *matches)}
-        raw_evidence = tuple(dict.fromkeys((*selection.evidence_ids, *(item.id for item in matches))))
-        return assemble(
+        raw_evidence = tuple(dict.fromkeys((*(item.id for item in matches), *selection.evidence_ids)))
+        result = assemble(
             _bundles(selection, evidence_by_id),
             tuple(evidence_by_id[source] for source in raw_evidence if source in evidence_by_id),
             policies=policies, candidates=candidates, events=events, related_evidence=sources,
             policy_evidence={policy: tuple(evidence_by_id[source] for source in ids if source in evidence_by_id)
                              for policy, ids in policy_sources.items()},
             unsupported=selection.unsupported, token_budget=token_budget, count_tokens=self.count_tokens,
+            raw_first=4 if complex_query else 0,
         )
+        if trace is not None:
+            trace.update(
+                intent=plan.intent, asked_at=visible_at, target_at=as_of, time_range=time_range,
+                candidates=matches,
+                retrieval=tuple({"query": terms, "before_rerank": tuple(item.id for item in before),
+                                 "after_rerank": tuple(item.id for item in after),
+                                 "selected": tuple(item.id for item in selected)}
+                                for terms, before, after, selected in sources_by_query),
+                event_ids=tuple(event.id for event in events),
+                selected_facts=tuple(fact for fact, _ in selection.pairs),
+                included_evidence_ids=tuple(item.id for item in result.evidence),
+                included_facts=result.facts, bundle_count=len(result.bundles),
+                dropped=result.dropped, unsupported=result.unsupported,
+            )
+        return result

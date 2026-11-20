@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
 from statistics import median
+from itertools import combinations
 import re
 
 from duetmem import Evidence, FactVersion, FactWrite
@@ -66,12 +67,25 @@ def parse_time(value):
     return result.replace(tzinfo=timezone.utc) if result.tzinfo is None else result
 
 
+def json_ready(value):
+    """Serialize traces/plans explicitly; never stringify arbitrary objects."""
+    if is_dataclass(value):
+        return json_ready(asdict(value))
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, dict):
+        if any(not isinstance(key, str) for key in value):
+            raise TypeError("JSON object keys must be strings")
+        return {key: json_ready(entry) for key, entry in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [json_ready(entry) for entry in value]
+    if value is None or type(value) in {str, int, float, bool}:
+        return value
+    raise TypeError(f"Unsupported JSON value: {type(value).__name__}")
+
+
 def serialize(item):
-    value = asdict(item)
-    for key, entry in value.items():
-        if isinstance(entry, datetime):
-            value[key] = entry.isoformat()
-    return value
+    return json_ready(item)
 
 
 def evidence_from(value):
@@ -105,12 +119,16 @@ def index_unique(rows, key="question_id"):
     return result
 
 
-def freeze_question(item, archived):
-    """Expand ranked archived windows into unique turns; do not copy labels."""
+QUESTION_TYPES = (
+    "knowledge-update", "temporal-reasoning", "multi-session",
+    "single-session-user", "single-session-assistant", "single-session-preference",
+)
+
+
+def dataset_turns(item):
+    """Sanitize original messages while keeping answer annotations separate."""
     qid = item["question_id"]
     index_unique([item])
-    if archived["question_id"] != qid or archived["question"] != item["question"]:
-        raise ValueError(f"Archive question mismatch: {qid}")
     dates, ids, sessions = (item[k] for k in ("haystack_dates", "haystack_session_ids", "haystack_sessions"))
     if not len(dates) == len(ids) == len(sessions) or len(ids) != len(set(ids)):
         raise ValueError(f"Invalid session alignment: {qid}")
@@ -122,8 +140,46 @@ def freeze_question(item, archived):
             turns.append(entry)
             if message.get("has_answer") is True:
                 annotated.append(entry.id)
+    labels = {
+        "question_id": qid, "question_type": item["question_type"],
+        "reference": item["answer"], "is_abstention": qid.endswith("_abs"),
+        "answer_session_ids": item.get("answer_session_ids", []),
+        "answer_marked_evidence_ids": annotated,
+    }
+    return turns, labels
+
+
+def snapshot_base(item, visibility, source):
+    if visibility not in {"exact", "day-end"}:
+        raise ValueError("visibility must be exact or day-end")
+    asked = parse_time(item["question_date"])
+    cutoff = asked if visibility == "exact" else asked.replace(hour=23, minute=59, second=59, microsecond=999999)
+    return {
+        "question_id": item["question_id"], "base_question_id": item["question_id"],
+        "variant_id": "original", "question": item["question"], "asked_at": asked.isoformat(),
+        "as_of": cutoff.isoformat(), "knowledge_cutoff": cutoff.isoformat(),
+        "visibility": visibility, "candidate_source": source,
+        "scope": "answer-relevant-session-subset; original-question replay",
+    }
+
+
+def seal_snapshot(snapshot):
+    snapshot["query_hash"] = fingerprint({key: snapshot[key] for key in (
+        "question_id", "question", "asked_at", "as_of", "knowledge_cutoff", "visibility"
+    )})
+    snapshot["candidate_hash"] = fingerprint(snapshot)
+    return snapshot
+
+
+def freeze_question(item, archived, *, visibility="exact"):
+    """Expand ranked archived windows into unique turns; do not copy labels."""
+    qid = item["question_id"]
+    if archived["question_id"] != qid or archived["question"] != item["question"]:
+        raise ValueError(f"Archive question mismatch: {qid}")
+    turns, labels = dataset_turns(item)
+    snapshot = snapshot_base(item, visibility, "raw_archive")
     selected, seen, windows = [], set(), []
-    cutoff = parse_time(item["question_date"])
+    cutoff = parse_time(snapshot["knowledge_cutoff"])
     for window in archived["retrieved"]:
         start, end = window["start_turn"], window["end_turn"]
         if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(turns):
@@ -136,32 +192,57 @@ def freeze_question(item, archived):
             if turn.recorded_at <= cutoff and turn.id not in seen:
                 seen.add(turn.id)
                 selected.append(serialize(turn))
-    snapshot = {
-        "question_id": qid, "base_question_id": qid, "variant_id": "original",
-        "question": item["question"], "as_of": cutoff.isoformat(),
-        "knowledge_cutoff": cutoff.isoformat(), "candidates": selected,
-        "windows": windows, "expansion": "exclusive_end_unique_turns_rank_order",
-        "scope": "answer-relevant-session-subset; original-question replay",
-    }
-    snapshot["candidate_hash"] = fingerprint(snapshot)
-    # The answer path gets only snapshot. These fields are scoring-only.
-    labels = {
-        "question_id": qid, "question_type": item["question_type"],
-        "reference": item["answer"], "is_abstention": qid.endswith("_abs"),
-        "answer_session_ids": item.get("answer_session_ids", []),
-        "answer_marked_evidence_ids": annotated,
-    }
-    return snapshot, labels
+    snapshot.update(candidates=selected, windows=windows, expansion="exclusive_end_unique_turns_rank_order")
+    return seal_snapshot(snapshot), labels
 
 
-def load_archive(dataset=DATASET, archive=ARCHIVE, expected=78):
+def freeze_native(item, native, *, visibility="exact"):
+    """Import caller-exported ranked Evidence, verifying each original turn."""
+    if native["question_id"] != item["question_id"] or native["question"] != item["question"]:
+        raise ValueError("Native snapshot question differs from the dataset")
+    original, labels = dataset_turns(item)
+    originals = {turn.id: turn for turn in original}
+    snapshot = snapshot_base(item, visibility, "native")
+    for key in ("as_of", "knowledge_cutoff"):
+        if key in native and parse_time(native[key]) != parse_time(snapshot[key]):
+            raise ValueError(f"Native {key} differs from the selected visibility contract")
+    if not isinstance(native.get("candidates"), list):
+        raise ValueError("Native snapshot must contain a ranked candidates list")
+    selected = {}
+    cutoff = parse_time(snapshot["knowledge_cutoff"])
+    for value in native["candidates"]:
+        turn = evidence_from(value)
+        if originals.get(turn.id) != turn:
+            raise ValueError(f"Native evidence differs from original message: {turn.id}")
+        if turn.recorded_at > cutoff:
+            raise ValueError(f"Native evidence is unavailable at the requested cutoff: {turn.id}")
+        selected.setdefault(turn.id, serialize(turn))
+    snapshot.update(candidates=list(selected.values()), expansion="native_ranked_original_turns",
+                    native_record_hash=fingerprint(native))
+    return seal_snapshot(snapshot), labels
+
+
+def load_archive(dataset=DATASET, archive=ARCHIVE, expected=78, *,
+                 question_types=("knowledge-update",), question_ids=None,
+                 native_candidates=None, visibility="exact"):
     items = json.loads(Path(dataset).read_text(encoding="utf-8"))
     index_unique(items)
-    questions = [row for row in items if row["question_type"] == "knowledge-update"]
-    if len(questions) != expected:
-        raise ValueError(f"Expected {expected} knowledge-update questions; found {len(questions)}")
-    archived = index_unique(read_jsonl(archive))
-    return [freeze_question(item, archived[item["question_id"]]) for item in questions]
+    if not question_types or set(question_types) - set(QUESTION_TYPES):
+        raise ValueError("Unknown or empty question-type selection")
+    questions = [row for row in items if row["question_type"] in question_types]
+    if question_ids is not None:
+        wanted = set(question_ids)
+        if not wanted or len(wanted) != len(question_ids):
+            raise ValueError("Question-ID selection must be nonempty and unique")
+        missing = wanted - {row["question_id"] for row in questions}
+        if missing:
+            raise ValueError(f"Question IDs missing from the selected categories: {sorted(missing)}")
+        questions = [row for row in questions if row["question_id"] in wanted]
+    if not questions or (expected is not None and len(questions) != expected):
+        raise ValueError(f"Expected {expected} selected questions; found {len(questions)}")
+    source = index_unique(read_jsonl(native_candidates or archive))
+    build = freeze_native if native_candidates else freeze_question
+    return [build(item, source[item["question_id"]], visibility=visibility) for item in questions]
 
 
 def coverage(ids, labels):
@@ -185,26 +266,39 @@ def metrics(rows, labels):
     hashes = {}
     answer_protocols = set()
     judge_protocols = set()
-    shared_extractions = set()
+    shared_extractions = {}
+    queries, plans = {}, {}
     by_arm = {}
     for row in rows:
         if row.get("correct") is not None and (type(row["correct"]) is not int or row["correct"] not in (0, 1)):
             raise ValueError("Judgements must be integer 0/1 or absent")
-        key = row["arm"], row["question_id"]
+        source = row.get("candidate_source", "legacy")
+        if source not in {"legacy", "raw_archive", "native"}:
+            raise ValueError(f"Unknown candidate source: {source}")
+        if source != "legacy" and any(not row.get(field) for field in (
+            "candidate_hash", "query_hash", "selection_plan_hash", "answer_protocol_hash"
+        )):
+            raise ValueError("Source-aware comparison requires candidate, query, plan and answer protocol hashes")
+        cell = row["arm"] if source == "legacy" else f"{source}/{row['arm']}"
+        key = source, row["arm"], row["question_id"]
         if key in seen:
             raise ValueError(f"Duplicate result: {key}")
         seen.add(key)
         candidate_hash = row.get("candidate_hash")
-        if candidate_hash and hashes.setdefault(row["question_id"], candidate_hash) != candidate_hash:
-            raise ValueError("Cannot compare arms with different frozen candidate hashes")
+        if candidate_hash and hashes.setdefault((source, row["question_id"]), candidate_hash) != candidate_hash:
+            raise ValueError("Cannot compare same-source arms with different frozen candidate hashes")
+        for field, seen_values in (("query_hash", queries), ("selection_plan_hash", plans)):
+            value = row.get(field)
+            if value and seen_values.setdefault(row["question_id"], value) != value:
+                raise ValueError(f"Cannot compare different {field} values for the same question")
         if row.get("answer_protocol_hash"):
             answer_protocols.add(row["answer_protocol_hash"])
         if row.get("judge_protocol_hash"):
             judge_protocols.add(row["judge_protocol_hash"])
         if row["arm"] in {"latest", "duetmem"} and row.get("claims_hash"):
-            shared_extractions.add(row["claims_hash"])
-        by_arm.setdefault(row["arm"], []).append(row)
-    if len(answer_protocols) > 1 or len(judge_protocols) > 1 or len(shared_extractions) > 1:
+            shared_extractions.setdefault(source, set()).add(row["claims_hash"])
+        by_arm.setdefault(cell, []).append(row)
+    if len(answer_protocols) > 1 or len(judge_protocols) > 1 or any(len(values) > 1 for values in shared_extractions.values()):
         raise ValueError("Cannot compare arms with different answering, scoring, or extraction inputs")
     summary = {}
     for arm, group in by_arm.items():
@@ -223,6 +317,20 @@ def metrics(rows, labels):
             "correct_abstention_rate": mean([row["correct"] for row in positive]),
             "answerable_abstention_rate": mean([row.get("abstain") for row in answerable]),
             "mean_annotated_turn_coverage": mean([coverage(row["included_evidence_ids"], labels[row["question_id"]]) for row in group]),
+            "candidate_annotated_turn_coverage": mean([
+                coverage(row["candidate_evidence_ids"], labels[row["question_id"]])
+                for row in group if "candidate_evidence_ids" in row
+            ]),
+            "candidate_sufficient_evidence_rate": mean([
+                sufficient(row["candidate_evidence_ids"], labels[row["question_id"]])
+                for row in group if "candidate_evidence_ids" in row
+            ]),
+            "mean_candidate_turn_retention": mean([
+                len(set(row["included_evidence_ids"])) / len(set(row["candidate_evidence_ids"]))
+                for row in group if row.get("candidate_evidence_ids")
+            ]),
+            "unsupported_rate": mean([row.get("unsupported_fired") for row in group]),
+            "mean_bundle_count": mean([row.get("bundle_count") for row in group]),
             "answer_session_hit_rate": mean([
                 bool(set(row.get("included_session_ids", ())) & set(labels[row["question_id"]]["answer_session_ids"]))
                 for row in group if labels[row["question_id"]].get("answer_session_ids")
@@ -233,14 +341,28 @@ def metrics(rows, labels):
             "median_input_tokens": median(input_tokens) if input_tokens else None,
             "all_answers_graded": bool(answered) and len(answered) == len(graded),
         }
+        summary[arm]["by_question_type"] = {}
+        for category in sorted({labels[row["question_id"]]["question_type"] for row in group}):
+            selected = [row for row in group if labels[row["question_id"]]["question_type"] == category]
+            category_grades = [row["correct"] for row in selected if type(row.get("correct")) is int]
+            summary[arm]["by_question_type"][category] = {
+                "prepared": len(selected), "graded": len(category_grades),
+                "correct": sum(category_grades), "accuracy": mean(category_grades),
+            }
     paired = {}
-    for left, right in (("raw", "latest"), ("raw", "duetmem"), ("latest", "duetmem")):
+    for left, right in combinations(sorted(by_arm), 2):
+        left_source, left_arm = left.split("/", 1) if "/" in left else ("legacy", left)
+        right_source, right_arm = right.split("/", 1) if "/" in right else ("legacy", right)
+        if left_source != right_source and left_arm != right_arm:
+            continue  # Diagonal contrasts change both factors and do not isolate either.
         a = {r["question_id"]: r for r in by_arm.get(left, ()) if type(r.get("correct")) is int}
         b = {r["question_id"]: r for r in by_arm.get(right, ()) if type(r.get("correct")) is int}
         common = a.keys() & b.keys()
         paired[f"{left}_vs_{right}"] = {
+            "contrast": "representation" if left_source == right_source else "candidate_source",
             "paired": len(common),
             "left_only_correct": sum(a[q]["correct"] == 1 and b[q]["correct"] == 0 for q in common),
             "right_only_correct": sum(a[q]["correct"] == 0 and b[q]["correct"] == 1 for q in common),
         }
-    return {"arms": summary, "paired": paired, "scope": "original knowledge-update replay; not historical RAW-RAG score"}
+    return {"arms": summary, "paired": paired,
+            "scope": "frozen-evidence replay; report selected cohorts separately from historical native scores"}

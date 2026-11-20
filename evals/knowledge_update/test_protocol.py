@@ -1,9 +1,21 @@
 import json
+from datetime import datetime, timezone
 import unittest
+from unittest.mock import patch
 
 from .fixtures import smoke
-from .protocol import ARCHIVE, DATASET, freeze_question, load_archive, metrics, sufficient
-from .runner import load_judge, parse_answer, prepare
+from .protocol import (
+    ARCHIVE, DATASET, fingerprint, freeze_native, freeze_question, json_ready, json_text,
+    load_archive, metrics, sufficient,
+)
+from .runner import load_judge, parse_answer, prepare, resolve_query_spec, validate_cached_claims
+
+
+def optional_archive_readable():
+    try:
+        return DATASET.is_file() and ARCHIVE.is_file()
+    except OSError:
+        return False
 
 
 def example():
@@ -48,7 +60,7 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             freeze_question(item, archived)
 
-    @unittest.skipUnless(DATASET.exists() and ARCHIVE.exists(), "Optional local benchmark files are absent")
+    @unittest.skipUnless(optional_archive_readable(), "Optional local benchmark files are absent or inaccessible")
     def test_actual_archive_has_78_and_valid_ranges(self):
         self.assertEqual(len(load_archive()), 78)
 
@@ -79,6 +91,95 @@ class ProtocolTests(unittest.TestCase):
         self.assertFalse(sufficient(["a"], labels))
         self.assertTrue(sufficient(["c"], labels))
         self.assertIsNone(sufficient(["c"], {**labels, "is_abstention": True}))
+
+    def test_native_snapshot_requires_exact_original_evidence(self):
+        item, archived = example()
+        raw, _ = freeze_question(item, archived)
+        native = {"question_id": "test", "question": item["question"], "candidates": raw["candidates"][:1]}
+        snapshot, labels = freeze_native(item, native)
+        self.assertEqual(snapshot["candidate_source"], "native")
+        self.assertEqual(snapshot["query_hash"], raw["query_hash"])
+        self.assertNotEqual(snapshot["candidate_hash"], raw["candidate_hash"])
+        native["candidates"][0] = {**native["candidates"][0], "text": "fabricated"}
+        with self.assertRaises(ValueError):
+            freeze_native(item, native)
+
+    def test_day_end_visibility_is_explicit_and_checked(self):
+        item, archived = example()
+        item["question_date"] = "2023/05/02 (Tue) 00:00"
+        item["haystack_dates"][1] = "2023/05/02 (Tue) 12:00"
+        exact, _ = freeze_question(item, archived)
+        late, _ = freeze_question(item, archived, visibility="day-end")
+        self.assertEqual(len(exact["candidates"]), 2)
+        self.assertEqual(len(late["candidates"]), 3)
+        native = {"question_id": "test", "question": item["question"], "candidates": late["candidates"]}
+        with self.assertRaises(ValueError):
+            freeze_native(item, native)
+        self.assertEqual(len(freeze_native(item, native, visibility="day-end")[0]["candidates"]), 3)
+
+    def test_cohort_selection_and_four_offline_cells(self):
+        item, archived = example()
+        item["question_type"] = "temporal-reasoning"
+        with patch("evals.knowledge_update.protocol.Path.read_text", return_value=json_text([item])), \
+             patch("evals.knowledge_update.protocol.read_jsonl", return_value=[archived]):
+            raw, labels = load_archive(expected=None, question_types=["temporal-reasoning"],
+                                       question_ids=["test"])[0]
+            with self.assertRaises(ValueError):
+                load_archive()  # Default remains exactly 78 knowledge-update questions.
+        native, _ = freeze_native(item, {"question_id": "test", "question": item["question"],
+                                        "candidates": raw["candidates"][:1]})
+        rows = []
+        count = lambda messages: len(json_text(messages).encode("utf-8"))
+        for snapshot in (raw, native):
+            source = snapshot["candidate_source"]
+            shared = {"question_id": "test", "candidate_source": source,
+                      "candidate_hash": snapshot["candidate_hash"], "claims": [], "versions": []}
+            validate_cached_claims(snapshot, shared)
+            for arm in ("raw", "duetmem"):
+                recalled, messages, _ = prepare(snapshot, shared, arm, count, 5000, query_plan="automatic")
+                plan = resolve_query_spec(snapshot, mode="automatic")[2]
+                rows.append({"question_id": "test", "arm": arm, "candidate_source": source,
+                             "candidate_hash": snapshot["candidate_hash"], "query_hash": snapshot["query_hash"],
+                             "selection_plan_hash": fingerprint(plan), "answer_protocol_hash": "one-protocol",
+                             "claims_hash": fingerprint(shared), "prediction": None, "messages": messages,
+                             "included_evidence_ids": [e.id for e in recalled.evidence],
+                             "candidate_evidence_ids": [e["id"] for e in snapshot["candidates"]]})
+        report = metrics(rows, [labels])
+        self.assertEqual(len(report["arms"]), 4)
+        self.assertEqual(len(report["paired"]), 4)
+        self.assertTrue(all(value["accuracy"] is None for value in report["arms"].values()))
+        self.assertTrue(all("answer_marked_evidence_ids" not in json_text(row["messages"]) for row in rows))
+        rows[1]["candidate_hash"] = "different-same-source"
+        with self.assertRaises(ValueError):
+            metrics(rows, [labels])
+
+    def test_strict_cache_identity_and_safe_plan_serialization(self):
+        snapshot, _ = freeze_question(*example())
+        shared = {"candidate_hash": snapshot["candidate_hash"], "candidate_source": "native"}
+        with self.assertRaises(ValueError):
+            validate_cached_claims(snapshot, shared)
+        shared["candidate_source"] = "raw_archive"
+        validate_cached_claims(snapshot, shared)
+        shared["candidate_hash"] = "wrong"
+        with self.assertRaises(ValueError):
+            validate_cached_claims(snapshot, shared)
+        now = datetime(2023, 5, 1, tzinfo=timezone.utc)
+        self.assertEqual(json_ready({"range": (now, now)})["range"], [now.isoformat(), now.isoformat()])
+        with self.assertRaises(TypeError):
+            json_ready(object())
+
+    def test_manual_target_is_independent_of_labels_and_keeps_question_date(self):
+        snapshot, _ = freeze_question(*example())
+        fact = {"subject": "user", "attribute": "code", "kind": "state", "value": "new",
+                "valid_from": "2023-05-02T00:00:00+00:00", "evidence_ids": ["test:s2:0"]}
+        count = lambda messages: len(json.dumps(messages))
+        recalled, messages, _ = prepare(snapshot, {"versions": [fact]}, "duetmem", count, 3000,
+                                       {"target_at": "2023-05-01T00:00:00+00:00",
+                                        "provenance": {"kind": "manual", "note": "selector diagnostic"}})
+        self.assertFalse(recalled.facts)
+        self.assertIn("Question date: 2023-05-25", messages[1]["content"])
+        with self.assertRaises(ValueError):
+            prepare(snapshot, {}, "raw", count, 3000, {"reference": "gold-only"})
 
 
 if __name__ == "__main__":
