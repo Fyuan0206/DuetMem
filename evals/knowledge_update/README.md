@@ -185,7 +185,8 @@ is the V0.2 default: the core planner sees only the question and its original da
 Its target time, context and query object are applied consistently to all arms;
 `raw` retains the full candidate pool, and the weak `latest` selector still ignores
 scope and object. Subqueries and time ranges are logged but cannot change frozen
-candidate retrieval. Use `--query-plan none` for a comparison without this planner.
+candidate retrieval. Use `--query-plan none` to omit automatically populated selector
+fields. Intent-aware selection and assembly still run on the question text.
 Optional `--query-specs` JSONL permits `question_id`, `subject`, `attribute`, `kind`,
 `context`, `query_object`, `target_at` and `provenance` only. A provenance object has
 `kind: manual|automatic|none` and may explain its origin. Use the same file for all
@@ -201,6 +202,20 @@ python -B -m evals.knowledge_update score --predictions evals/knowledge_update/r
 # Repeat score for latest and duetmem, then:
 python -B -m evals.knowledge_update summarize --results evals/knowledge_update/runs/raw-score/results.jsonl evals/knowledge_update/runs/latest-score/results.jsonl evals/knowledge_update/runs/duetmem-score/results.jsonl --labels evals/knowledge_update/runs/frozen/labels.jsonl --output evals/knowledge_update/runs/comparison.json
 ```
+
+Pass `--cognitive-labels <path>/longmemeval_s_认知分类.jsonl` to `summarize` to
+group each arm by cognitive primary category and by operation. A question counts
+once under its primary category and once under each of its operation tags. The
+summarizer checks question IDs, available question text, benchmark type, and
+abstention status. A full classification file can cover a smaller replay cohort.
+Only `summarize` reads the classification and records its SHA-256.
+
+Each group reports graded accuracy, counts of questions flagged for annotation
+review, and marked turn/session coverage both before and after prompt assembly.
+`complete_rate` is the proportion of measured rows that cover every marked turn
+or answer session for the indicated stage. `measured` excludes rows without the
+stage field or the matching annotation. These labels describe the local
+exploratory classification, which used reference answers and evidence.
 
 The scorer imports the bundled, byte-identical `unified_judge.py` snapshot of the
 workspace's `unified-v1` prompt and strict parser, and verifies its archived SHA256

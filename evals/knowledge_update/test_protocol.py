@@ -71,6 +71,54 @@ class ProtocolTests(unittest.TestCase):
         self.assertIsNone(result["accuracy"])
         self.assertEqual(result["graded"], 0)
 
+    def test_cognitive_summary_groups_overlapping_ops_and_measures_two_stages(self):
+        snapshot, labels = freeze_question(*example())
+        labels["answer_session_ids"] = ["s1", "s2"]
+        row = {
+            "arm": "raw", "question_id": "test", "question": snapshot["question"], "correct": 1,
+            "candidate_evidence_ids": ["test:s1:1", "test:s2:0"],
+            "candidate_session_ids": ["s1", "s2"],
+            "included_evidence_ids": ["test:s2:0"], "included_session_ids": ["s2"],
+        }
+        cognitive = {
+            "question_id": "test", "question": snapshot["question"], "question_type": labels["question_type"],
+            "primary": "event", "operations": ["time_order", "integrate"],
+            "is_abstention": False, "needs_review": True,
+        }
+        raw = metrics([row], [labels])["arms"]["raw"]
+        self.assertNotIn("by_cognitive_primary", raw)
+        other = {**cognitive, "question_id": "unused"}
+        report = metrics([row], [labels], cognitive_labels=[cognitive, other])["arms"]["raw"]
+        events = report["by_cognitive_primary"]["event"]
+        self.assertEqual(report["by_cognitive_operation"], {"time_order": events, "integrate": events})
+        self.assertEqual((events["graded"], events["accuracy"], events["needs_review"]), (1, 1.0, 1))
+        for unit in ("turns", "sessions"):
+            self.assertEqual(events["annotated_evidence"][f"candidate_{unit}"],
+                             {"measured": 1, "mean_coverage": 1.0, "complete_rate": 1.0})
+            self.assertEqual(events["annotated_evidence"][f"included_{unit}"],
+                             {"measured": 1, "mean_coverage": 0.5, "complete_rate": 0.0})
+        del row["candidate_evidence_ids"]
+        report = metrics([row], [labels], cognitive_labels=[cognitive])["arms"]["raw"]
+        self.assertEqual(report["by_cognitive_primary"]["event"]["annotated_evidence"]["candidate_turns"],
+                         {"measured": 0, "mean_coverage": None, "complete_rate": None})
+
+    def test_cognitive_summary_rejects_mismatched_ambiguous_sidecar(self):
+        snapshot, labels = freeze_question(*example())
+        row = {"arm": "raw", "question_id": "test", "question": snapshot["question"],
+               "included_evidence_ids": []}
+        cognitive = {"question_id": "test", "question": snapshot["question"], "primary": "personal_fact",
+                     "question_type": labels["question_type"], "operations": ["version_select"],
+                     "is_abstention": False, "needs_review": False}
+        for bad in ([], [cognitive, cognitive], [{**cognitive, "question_id": "../test"}],
+                    [{**cognitive, "question": "Different question"}],
+                    [{**cognitive, "question_type": "temporal-reasoning"}],
+                    [{**cognitive, "is_abstention": True}],
+                    [{**cognitive, "primary": "episodic"}],
+                    [{**cognitive, "operations": ["recall", "aggregate"]}],
+                    [{**cognitive, "operations": ["aggregate", "aggregate"]}]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                metrics([row], [labels], cognitive_labels=bad)
+
     def test_complete_request_budget_and_citation_validation(self):
         snapshot, _ = freeze_question(*example())
         count = lambda messages: len(json.dumps(messages))

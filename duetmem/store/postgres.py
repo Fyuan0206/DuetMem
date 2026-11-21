@@ -920,6 +920,7 @@ class PostgresStore:
         limit: int,
         *,
         as_of: datetime | None = None,
+        time_range: tuple[datetime, datetime] | None = None,
     ) -> tuple[Evidence, ...]:
         if type(limit) is not int or limit < 0:
             raise ValueError("Evidence search limit must be a nonnegative integer")
@@ -927,13 +928,15 @@ class PostgresStore:
             return ()
         vector = _vector_literal(embedding)
         terms = _any_word(query)
+        start, end = time_range or (None, None)
         with self._connect() as connection:
             rows = connection.execute(
                 f"""
                 WITH params AS (
                     SELECT %s::text AS bank, %s::timestamptz AS as_of,
                         websearch_to_tsquery('simple'::regconfig, %s) AS terms,
-                        %s::vector(384) AS query_vector
+                        %s::vector(384) AS query_vector,
+                        %s::timestamptz AS range_start, %s::timestamptz AS range_end
                 ), by_keyword AS (
                     SELECT id, row_number() OVER (
                         ORDER BY ts_rank_cd(keywords, terms) DESC, id
@@ -941,6 +944,8 @@ class PostgresStore:
                     FROM duetmem_evidence, params
                     WHERE bank_id = bank AND keywords @@ terms
                         AND (as_of IS NULL OR recorded_at <= as_of)
+                        AND (range_start IS NULL OR COALESCE(occurred_at, recorded_at)
+                            BETWEEN range_start AND range_end)
                     ORDER BY position LIMIT %s
                 ), by_vector AS (
                     SELECT id, row_number() OVER (
@@ -949,6 +954,8 @@ class PostgresStore:
                     FROM duetmem_evidence, params
                     WHERE bank_id = bank AND embedding IS NOT NULL AND query_vector IS NOT NULL
                         AND (as_of IS NULL OR recorded_at <= as_of)
+                        AND (range_start IS NULL OR COALESCE(occurred_at, recorded_at)
+                            BETWEEN range_start AND range_end)
                     ORDER BY position LIMIT %s
                 ), scores AS (
                     SELECT id AS evidence_id, sum(1.0 / (60 + position)) AS score
@@ -961,6 +968,6 @@ class PostgresStore:
                 WHERE id = evidence_id AND bank_id = bank
                 ORDER BY score DESC, id LIMIT %s
                 """,
-                (bank_id, as_of, terms, vector, limit, limit, limit),
+                (bank_id, as_of, terms, vector, start, end, limit, limit, limit),
             ).fetchall()
         return tuple(Evidence(**row) for row in rows)

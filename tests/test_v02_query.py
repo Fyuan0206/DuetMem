@@ -63,6 +63,86 @@ class QueryPlanTests(unittest.TestCase):
         self.assertEqual(plan.intent, "temporal_relation")
         self.assertEqual(plan.subqueries, ("the team meeting", "I attend the workshop"))
 
+    def test_temporal_order_preserves_two_explicit_choices(self):
+        for question, expected in (
+            ("Which event did I attend first, the 'Intro to Design' workshop or the 'Python Basics' webinar?",
+             ("the 'Intro to Design' workshop", "the 'Python Basics' webinar")),
+            ("Which vehicle did I repair first in February, the bike or the car?", ("the bike", "the car")),
+            ("Did Friday's picnic or Saturday's concert happen first?", ("Friday's picnic", "Saturday's concert")),
+            ("Who started first, Alice or Bob?", ("Alice", "Bob")),
+        ):
+            with self.subTest(question=question):
+                plan = plan_query(question, asked_at=ASKED)
+                self.assertEqual(plan.intent, "temporal_order")
+                self.assertEqual(plan.subqueries, expected)
+                self.assertIsNone(plan.target_at)
+
+    def test_event_order_with_three_choices_preserves_original_query(self):
+        plan = plan_query("Which opened first, the library or the garden or the museum?", asked_at=ASKED)
+        self.assertEqual(plan.intent, "temporal_order")
+        self.assertFalse(plan.subqueries)
+        self.assertEqual(plan_query("What is my first name?", asked_at=ASKED).intent, "current")
+
+    def test_elapsed_question_keeps_relative_anchor_or_asks_from_present(self):
+        both = plan_query("How many days had passed since I bought the camera when I took the first photo?", asked_at=ASKED)
+        self.assertEqual(both.intent, "temporal_relation")
+        self.assertEqual(both.subqueries, ("I bought the camera", "I took the first photo"))
+        elapsed = plan_query("How many days ago did I book the flight?", asked_at=ASKED)
+        self.assertEqual(elapsed.intent, "temporal_relation")
+        self.assertIsNone(elapsed.time_range)
+        unresolved = plan_query("How many days did it take for the package to arrive after I ordered it?", asked_at=ASKED)
+        self.assertEqual(unresolved.intent, "temporal_relation")
+        self.assertFalse(unresolved.subqueries)
+
+    def test_quantity_compare_and_aggregate_are_separate_operations(self):
+        for question, intent in (
+            ("How much more did I spend on the workshop than on the webinar?", "quantity_compare"),
+            ("What is the difference in price between the two cameras?", "quantity_compare"),
+            ("What percentage of my appointments did I attend?", "quantity_compare"),
+            ("How much total money have I spent on bike repairs since the start of the year?", "aggregate"),
+            ("What is the combined cost of the parts?", "aggregate"),
+            ("How many bikes do I own?", "current"),
+        ):
+            with self.subTest(question=question):
+                self.assertEqual(plan_query(question, asked_at=ASKED).intent, intent)
+        pair = plan_query("How much more expensive was the taxi ride than the train fare?", asked_at=ASKED)
+        self.assertEqual(pair.subqueries, ("the taxi ride", "the train fare"))
+
+    def test_recommendation_request_differs_from_recall(self):
+        for question, intent in (
+            ("Can you suggest accessories for my camera?", "personalize"),
+            ("My kitchen is messy again. Any tips?", "personalize"),
+            ("What should I serve with my homegrown herbs?", "personalize"),
+            ("What camera did you previously suggest for me?", "recall"),
+            ("Can you repeat the tips you recommended for me last month?", "historical"),
+            ("Can you recommend a camera?", "current"),
+        ):
+            with self.subTest(question=question):
+                self.assertEqual(plan_query(question, asked_at=ASKED).intent, intent)
+
+    def test_relative_date_window_is_a_hint_not_a_fact_cutoff(self):
+        thursday = plan_query("Which workshop did I attend last Thursday?", asked_at=ASKED)
+        self.assertEqual(thursday.intent, "historical")
+        self.assertIsNone(thursday.target_at)
+        self.assertEqual(thursday.time_range, (
+            datetime(2024, 3, 14, tzinfo=UTC), datetime(2024, 3, 15, tzinfo=UTC) - timedelta(microseconds=1),
+        ))
+        weeks = plan_query("Which film did I see two weeks ago?", asked_at=ASKED)
+        self.assertEqual(weeks.intent, "historical")
+        self.assertEqual(weeks.time_range, (
+            datetime(2024, 3, 4, tzinfo=UTC), datetime(2024, 3, 11, tzinfo=UTC) - timedelta(microseconds=1),
+        ))
+        rolling = plan_query("How many workshops did I attend in the past three months?", asked_at=ASKED)
+        self.assertEqual(rolling.intent, "aggregate")
+        self.assertEqual(rolling.time_range, (datetime(2023, 12, 20, 12, tzinfo=UTC), ASKED))
+        month = plan_query("Which workshops did I attend in December?", asked_at=ASKED)
+        self.assertEqual(month.intent, "historical")
+        self.assertEqual(month.time_range, (
+            datetime(2023, 12, 1, tzinfo=UTC), datetime(2024, 1, 1, tzinfo=UTC) - timedelta(microseconds=1),
+        ))
+        upcoming = plan_query("Which workshop will I attend in December?", asked_at=ASKED)
+        self.assertIsNone(upcoming.time_range)
+
     def test_ambiguous_multi_anchor_lists_are_not_split(self):
         plan = plan_query("How many days between visiting Alice and Bob and returning home?", asked_at=ASKED)
         self.assertEqual(plan.intent, "temporal_relation")

@@ -24,8 +24,19 @@ from .models import (
 )
 from .procedure import assess
 from .query import plan_query
-from .select import Selection, rank_facts, select_applicable, select_knowledge, select_latest
+from .select import (
+    Selection,
+    personalization_events,
+    personalization_source_ids,
+    rank_facts,
+    select_applicable,
+    select_knowledge,
+    select_latest,
+)
 from ..store import ROUTES, PostgresStore
+
+
+_MULTI_EVIDENCE = frozenset({"aggregate", "quantity_compare", "temporal_relation", "temporal_order"})
 
 
 def _estimate_tokens(text: str) -> int:
@@ -310,26 +321,29 @@ class DuetMem:
                 raise ValueError(f"Conflicting candidate ID: {evidence.id}")
         leads = {source: rank for rank, source in enumerate(sources)}
         grounded = [fact for fact in facts if all(source in sources for source in fact.evidence_ids)]
+        plan = plan_query(query, asked_at=knowledge_cutoff or as_of)
         if arm == "latest":
             selection = select_latest(
                 grounded, as_of, query=query, subject=subject, attribute=attribute,
                 leads=leads, fact_limit=fact_limit,
             )
         elif arm == "duetmem":
+            personal_leads = {
+                source: leads[source] for source in personalization_source_ids(sources.values(), query)
+            } if plan.intent == "personalize" else None
             selection = select_knowledge(
                 _versions(grounded), query, as_of=as_of,
                 context=context_values(context) if context is not None else {},
                 leads=leads, subject=subject, attribute=attribute, kind=kind,
-                query_object=query_object, fact_limit=fact_limit,
+                query_object=query_object, fact_limit=fact_limit, personalization_leads=personal_leads,
             )
         else:
             selection = Selection()
-        plan = plan_query(query, asked_at=knowledge_cutoff or as_of)
         return assemble(
             _bundles(selection, sources), tuple(sources.values()),
             unsupported=selection.unsupported, token_budget=token_budget,
             count_tokens=self.count_tokens,
-            raw_first=4 if plan.intent in {"aggregate", "temporal_relation"} else 0,
+            raw_first=4 if plan.intent in _MULTI_EVIDENCE else 0,
         )
 
     def recall(
@@ -372,7 +386,8 @@ class DuetMem:
             require_timestamp(as_of, "as_of")
         plan = plan_query(query, asked_at=visible_at)
         as_of = as_of if as_of is not None else (plan.target_at or visible_at)
-        complex_query = plan.intent in {"aggregate", "temporal_relation"}
+        complex_query = plan.intent in _MULTI_EVIDENCE
+        personalize = plan.intent == "personalize"
         if evidence_limit is None:
             evidence_limit = 16 if complex_query else 8
         if time_range is None:
@@ -415,22 +430,49 @@ class DuetMem:
                 ),
                 _event_text, event_limit,
             )
+            requests = [("anchor", terms, vector) for terms, vector in anchor_vectors]
+            if not anchors and time_range is not None and "time" in routes and evidence_limit > 1:
+                # A later message may describe an earlier event, so a date
+                # lane supplements the unrestricted search.
+                requests.append(("time", query, embedding))
+            requests.append(("query", query, embedding))
             sources_by_query = []
-            for terms, vector in (*anchor_vectors, (query, embedding)):
-                limit = min(4, evidence_limit) if terms != query else evidence_limit
-                spread = plan.intent == "aggregate" and terms == query
-                rank_limit = 2 * limit if spread else limit
+            spread = plan.intent in {"aggregate", "quantity_compare"}
+            for channel, terms, vector in requests:
+                limit = evidence_limit if channel == "query" else min(4, evidence_limit)
+                candidate_limit = limit * max(pool, 2 if spread else 1)
+                search_options = {"time_range": time_range} if channel == "time" else {}
                 before_rank = tuple(store.search_evidence(
-                    bank_id, terms, vector, max(rank_limit, limit * pool), as_of=visible_at,
+                    bank_id, terms, vector, candidate_limit, as_of=visible_at, **search_options,
                 ))
+                rank_limit = len(before_rank) if spread else limit
                 after_rank = self._best(terms, before_rank, lambda item: item.text, rank_limit)
                 selected = _spread_sessions(after_rank)[:limit] if spread else after_rank
-                sources_by_query.append((terms, before_rank, after_rank, selected))
-            matches = _merge_hits([selected for _, _, _, selected in sources_by_query], evidence_limit)
+                sources_by_query.append((channel, terms, before_rank, after_rank, selected))
+
+            groups = [selected for _, _, _, _, selected in sources_by_query]
+            anchor_groups = [selected for channel, _, _, _, selected in sources_by_query if channel == "anchor"]
+            if anchor_groups:
+                # A shared hit should not consume an anchor's slot and let
+                # the unrestricted lane displace its next relevant turn.
+                leading = _merge_hits(anchor_groups, len(anchor_groups))
+                matches = _merge_hits([(item,) for item in leading] + groups, evidence_limit)
+            elif spread:
+                combined = _merge_hits(groups, sum(map(len, groups)))
+                matches = _spread_sessions(combined)[:evidence_limit]
+            else:
+                matches = _merge_hits(groups, evidence_limit)
             leads = {item.id: position for position, item in enumerate(matches)}
+            personal_leads = None
+            if personalize:
+                personal_ids = personalization_source_ids(matches, query)
+                events = personalization_events(events, query, personal_ids)
+                personal_leads = {source: leads[source] for source in personal_ids}
             for position, event in enumerate(events):
                 for source in event.evidence_ids:
                     leads[source] = min(position, leads.get(source, position))
+                    if personal_leads is not None:
+                        personal_leads[source] = min(position, personal_leads.get(source, position))
 
             versions = store.fact_versions(bank_id)
             if asked_at is not None:
@@ -445,7 +487,7 @@ class DuetMem:
             selection = select_knowledge(
                 versions, query, as_of=as_of, context=request, leads=leads,
                 subject=subject, attribute=attribute, kind=kind, query_object=query_object,
-                history_limit=history_limit, fact_limit=fact_limit,
+                history_limit=history_limit, fact_limit=fact_limit, personalization_leads=personal_leads,
             )
             source_ids = [source for pair in selection.pairs for fact in pair
                           if fact is not None for source in fact.evidence_ids]
@@ -507,19 +549,29 @@ class DuetMem:
             policy_evidence={policy: tuple(evidence_by_id[source] for source in ids if source in evidence_by_id)
                              for policy, ids in policy_sources.items()},
             unsupported=selection.unsupported, token_budget=token_budget, count_tokens=self.count_tokens,
-            raw_first=4 if complex_query else 0,
+            raw_first=4 if complex_query else 1 if (personalize or time_range is not None) else 0,
+            anchor_groups=anchor_groups,
         )
         if trace is not None:
+            included = {item.id for item in result.evidence}
+            merged = {item.id for item in matches}
             trace.update(
                 intent=plan.intent, asked_at=visible_at, target_at=as_of, time_range=time_range,
                 candidates=matches,
-                retrieval=tuple({"query": terms, "before_rerank": tuple(item.id for item in before),
+                retrieval=tuple({"route": channel, "query": terms, "before_rerank": tuple(item.id for item in before),
                                  "after_rerank": tuple(item.id for item in after),
                                  "selected": tuple(item.id for item in selected)}
-                                for terms, before, after, selected in sources_by_query),
+                                for channel, terms, before, after, selected in sources_by_query),
+                anchors=tuple(
+                    {"query": terms, "candidate_ids": tuple(item.id for item in selected),
+                     "merged_ids": tuple(item.id for item in selected if item.id in merged),
+                     "included_ids": tuple(item.id for item in selected if item.id in included)}
+                    for channel, terms, _, _, selected in sources_by_query if channel == "anchor"
+                ),
                 event_ids=tuple(event.id for event in events),
                 selected_facts=tuple(fact for fact, _ in selection.pairs),
                 included_evidence_ids=tuple(item.id for item in result.evidence),
+                included_sessions=tuple(dict.fromkeys(item.session_id for item in result.evidence)),
                 included_facts=result.facts, bundle_count=len(result.bundles),
                 dropped=result.dropped, unsupported=result.unsupported,
             )

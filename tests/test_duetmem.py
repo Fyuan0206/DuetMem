@@ -22,6 +22,7 @@ from duetmem import (
     Refusal,
     render,
 )
+from duetmem.memory.assemble import assemble
 from duetmem.memory.extract import extraction_prompt, parse_extraction, segment_id, segments
 from duetmem.memory.procedure import assess
 from duetmem.memory.query import plan_query
@@ -335,6 +336,44 @@ class RecallTests(unittest.TestCase):
         self.assertEqual(trace["candidates"], (meeting, workshop))
         self.assertEqual(trace["included_evidence_ids"], ("meeting", "workshop"))
 
+    def test_two_event_budget_uses_shorter_support_for_the_first_anchor(self):
+        long = evidence("long", "Team meeting notes. " * 100)
+        brief = evidence("brief", "The team meeting was Monday.")
+        workshop = evidence("workshop", "I attended the workshop on Friday.")
+        distractor = evidence("distractor", "Our team had a busy week.")
+        question = "How many days before the team meeting did I attend the workshop?"
+        anchors = plan_query(question, asked_at=MAY_29).subqueries
+        hits = {anchors[0]: (long, brief), anchors[1]: (workshop,), question: (distractor,)}
+
+        class AnchoredStore(RecallStore):
+            def search_evidence(self, bank_id, query, embedding, limit, *, as_of):
+                return hits[query][:limit]
+
+        memory = DuetMem(AnchoredStore([], [], [long, brief, workshop, distractor]))
+        budget = memory.count_tokens(render(assemble((), (brief, workshop))))
+        trace = {}
+        recalled = memory.recall("bank", question, asked_at=MAY_29, token_budget=budget, trace=trace)
+        self.assertEqual(recalled.raw_evidence, (brief, workshop))
+        self.assertEqual([anchor["included_ids"] for anchor in trace["anchors"]],
+                         [("brief",), ("workshop",)])
+        self.assertLessEqual(memory.count_tokens(render(recalled)), budget)
+
+    def test_shared_anchor_hit_does_not_displace_the_other_anchor_candidate(self):
+        general = evidence("general", "We plan team meetings and workshops.")
+        workshop = evidence("workshop", "I attended the workshop on Friday.")
+        unrelated = evidence("unrelated", "The team bought new furniture.")
+        question = "How many days before the team meeting did I attend the workshop?"
+        anchors = plan_query(question, asked_at=MAY_29).subqueries
+        hits = {anchors[0]: (general,), anchors[1]: (general, workshop), question: (unrelated,)}
+
+        class AnchoredStore(RecallStore):
+            def search_evidence(self, bank_id, query, embedding, limit, *, as_of):
+                return hits[query][:limit]
+
+        memory = DuetMem(AnchoredStore([], [], [general, workshop, unrelated]))
+        recalled = memory.recall("bank", question, asked_at=MAY_29, evidence_limit=2)
+        self.assertEqual(recalled.raw_evidence, (general, workshop))
+
     def test_target_date_is_distinct_from_when_a_fact_was_learned(self):
         late = evidence("late-note", "My May score was 25:50.", MAY_27)
         future = evidence("future-note", "I later corrected that score to 24:00.", MAY_29)
@@ -358,6 +397,17 @@ class RecallTests(unittest.TestCase):
             asked_at=MAY_29, evidence_limit=2,
         )
         self.assertEqual(result.raw_evidence, (first, another))
+
+    def test_aggregate_keeps_diversity_across_the_full_reranked_pool(self):
+        repeated = tuple(evidence(str(index), f"Detail {index} about my jacket.") for index in range(5))
+        other = replace(evidence("boots", "I returned a pair of boots."), session_id="other")
+        hits = (*repeated, other)
+        store = RecallStore([], [], hits, hits=hits)
+        result = DuetMem(store, rerank=lambda query, texts: list(range(len(texts), 0, -1))).recall(
+            "bank", "How many items of clothing did I pick up or return?",
+            asked_at=MAY_29, evidence_limit=2,
+        )
+        self.assertEqual(result.raw_evidence, (repeated[0], other))
 
     def test_scoped_update_takes_precedence_and_blocks_stale_policy(self):
         scoped = replace(self.preference, value="DaVinci", scope={"project": "work"})
@@ -665,6 +715,30 @@ class PostgresTests(unittest.TestCase):
         self.memory.retain(self.bank, evidence=[report])
         self.assertFalse(self.store.search_evidence(self.bank, "workshop", None, 8, as_of=MAY_27))
         self.assertEqual(self.store.search_evidence(self.bank, "workshop", None, 8, as_of=MAY_29), (report,))
+
+    def test_scoped_original_search_preserves_late_reports_and_visibility(self):
+        report = replace(evidence("reported-later", "I attended the workshop.", MAY_27),
+                         occurred_at=MAY_25)
+        untimed = evidence("same-day", "The workshop started at nine.")
+        outside = evidence("outside", "A second workshop was held.", MAY_27)
+        future = replace(evidence("future", "A later mention of that workshop.", MAY_29),
+                         occurred_at=MAY_25)
+        self.memory.retain(self.bank, evidence=[report, untimed, outside, future])
+        trace = {}
+        result = self.memory.recall(
+            self.bank, "Which workshop did I attend on 2023-05-25?", asked_at=MAY_27, trace=trace,
+        )
+        self.assertEqual({item.id for item in result.raw_evidence},
+                         {"reported-later", "same-day", "outside"})
+        timed = next(record for record in trace["retrieval"] if record["route"] == "time")
+        self.assertEqual(set(timed["selected"]), {"reported-later", "same-day"})
+        unrestricted = self.memory.recall(
+            self.bank, "Which workshop did I attend on 2023-05-25?", asked_at=MAY_27,
+            routes=frozenset({"keyword"}), trace=trace,
+        )
+        self.assertEqual({item.id for item in unrestricted.raw_evidence},
+                         {"reported-later", "same-day", "outside"})
+        self.assertNotIn("time", {record["route"] for record in trace["retrieval"]})
 
     def test_cached_replay_rebuilds_version_ends_using_only_candidate_evidence(self):
         from evals.knowledge_update.protocol import serialize

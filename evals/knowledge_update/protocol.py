@@ -124,6 +124,34 @@ QUESTION_TYPES = (
     "single-session-user", "single-session-assistant", "single-session-preference",
 )
 
+COGNITIVE_PRIMARY = frozenset({
+    "event", "interaction", "personal_fact", "preference", "knowledge", "procedure", "intention",
+})
+COGNITIVE_OPERATIONS = frozenset({
+    "recall", "time_anchor", "time_order", "time_interval", "version_select", "integrate",
+    "aggregate", "quantity_compute", "personalize",
+})
+
+
+def index_cognitive_labels(rows):
+    """Validate the report-side projection of the cognitive classification JSONL."""
+    for row in rows:
+        if not isinstance(row, dict) or "question_id" not in row:
+            raise ValueError("Cognitive labels require a question_id object field")
+        primary, ops, qid = row.get("primary"), row.get("operations"), row["question_id"]
+        if not isinstance(primary, str) or primary not in COGNITIVE_PRIMARY:
+            raise ValueError(f"Unknown primary cognitive category: {qid}")
+        if (not isinstance(ops, list) or not ops
+                or any(not isinstance(op, str) or op not in COGNITIVE_OPERATIONS for op in ops)
+                or len(ops) != len(set(ops)) or ("recall" in ops and len(ops) != 1)):
+            raise ValueError(f"Invalid cognitive operations: {qid}")
+        if (row.get("question_type") not in QUESTION_TYPES
+                or not isinstance(row.get("question"), str) or not row["question"].strip()
+                or type(row.get("is_abstention")) is not bool
+                or type(row.get("needs_review")) is not bool):
+            raise ValueError(f"Invalid cognitive label metadata: {qid}")
+    return index_unique(rows)
+
 
 def dataset_turns(item):
     """Sanitize original messages while keeping answer annotations separate."""
@@ -260,8 +288,34 @@ def sufficient(ids, labels):
     return any(set(group) <= set(ids) for group in groups)
 
 
-def metrics(rows, labels):
+def cognitive_group_metrics(group, labels, cognitive):
+    graded = [row["correct"] for row in group if type(row.get("correct")) is int]
+    evidence = {}
+    for stage in ("candidate", "included"):
+        for unit, key in (("evidence", "answer_marked_evidence_ids"), ("session", "answer_session_ids")):
+            field = f"{stage}_{unit}_ids"
+            measured = []
+            for row in group:
+                expected = set(labels[row["question_id"]].get(key, ()))
+                if expected and field in row:
+                    measured.append(len(expected.intersection(row[field])) / len(expected))
+            evidence[f"{stage}_{'turns' if unit == 'evidence' else 'sessions'}"] = {
+                "measured": len(measured),
+                "mean_coverage": sum(measured) / len(measured) if measured else None,
+                "complete_rate": measured.count(1.0) / len(measured) if measured else None,
+            }
+    return {
+        "prepared": len(group), "graded": len(graded), "correct": sum(graded),
+        "accuracy": sum(graded) / len(graded) if graded else None,
+        "abstention_questions": sum(cognitive[row["question_id"]]["is_abstention"] for row in group),
+        "needs_review": sum(cognitive[row["question_id"]]["needs_review"] for row in group),
+        "annotated_evidence": evidence,
+    }
+
+
+def metrics(rows, labels, *, cognitive_labels=None):
     labels = index_unique(labels)
+    cognitive = index_cognitive_labels(cognitive_labels) if cognitive_labels is not None else None
     seen = set()
     hashes = {}
     answer_protocols = set()
@@ -270,6 +324,15 @@ def metrics(rows, labels):
     queries, plans = {}, {}
     by_arm = {}
     for row in rows:
+        if cognitive is not None:
+            qid = row["question_id"]
+            label = cognitive.get(qid)
+            if label is None:
+                raise ValueError(f"Missing cognitive label for result: {qid}")
+            if (label["question_type"] != labels[qid]["question_type"]
+                    or label["is_abstention"] != labels[qid].get("is_abstention", False)
+                    or ("question" in row and label["question"] != row["question"])):
+                raise ValueError(f"Cognitive label metadata differs from the replay: {qid}")
         if row.get("correct") is not None and (type(row["correct"]) is not int or row["correct"] not in (0, 1)):
             raise ValueError("Judgements must be integer 0/1 or absent")
         source = row.get("candidate_source", "legacy")
@@ -349,6 +412,17 @@ def metrics(rows, labels):
                 "prepared": len(selected), "graded": len(category_grades),
                 "correct": sum(category_grades), "accuracy": mean(category_grades),
             }
+        if cognitive is not None:
+            by_primary, by_operation = {}, {}
+            for row in group:
+                label = cognitive[row["question_id"]]
+                by_primary.setdefault(label["primary"], []).append(row)
+                for operation in label["operations"]:
+                    by_operation.setdefault(operation, []).append(row)
+            for key, groups in (("by_cognitive_primary", by_primary), ("by_cognitive_operation", by_operation)):
+                summary[arm][key] = {
+                    name: cognitive_group_metrics(selected, labels, cognitive) for name, selected in groups.items()
+                }
     paired = {}
     for left, right in combinations(sorted(by_arm), 2):
         left_source, left_arm = left.split("/", 1) if "/" in left else ("legacy", left)

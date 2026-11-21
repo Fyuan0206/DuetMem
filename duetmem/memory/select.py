@@ -6,12 +6,12 @@ snapshot when knowledge availability must also be restricted.
 
 import re
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 
-from .models import FactVersion, FactWrite, context_values, require_text, require_timestamp
-from .query import query_intent
+from .models import Event, Evidence, FactVersion, FactWrite, context_values, require_text, require_timestamp
+from .query import period_reference, query_intent
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,91 @@ class Selection:
 
 def _terms(text: str) -> set[str]:
     return set(re.findall(r"[^\W_]+", text.casefold()))
+
+
+_PROMPT_WORDS = frozenset("""
+    a about again am an and any are as at be been but by can could do does for
+    from get getting give going good had has have help helpful how i if in is it
+    its just know like looking make me might more much my need new now of on one
+    or our please really recommend recommendations recommending recently say
+    some something should suggest suggestions tell than that the them then there
+    these they think this those time to today too trying up use using want was
+    way we were what when where which who will with would you your advice better
+    idea ideas lately tip tips planning related interesting useful user around
+    一下 一个 一些 可以 能不 不能 推荐 建议 如何 怎么 怎样 想要 有没有 有没 没有
+    帮我 适合 的话 最近 觉得 什么 哪些 是否 应该 能否 我的 我想 我该 我有
+""".split())
+_PERSONAL_KINDS = frozenset({"fact", "state", "preference", "constraint"})
+_TOPIC_SOURCE_ROLES = frozenset({"user", "tool", "feedback"})
+_CJK = re.compile(r"[\u3400-\u9fff]+")
+
+
+def _topic_terms(text: str) -> set[str]:
+    """Disregard language that solicits advice instead of naming its topic."""
+    words = _terms(_CJK.sub(" ", text)) - _PROMPT_WORDS
+    terms = set()
+    for word in words:
+        if len(word) < 2 or word.isdecimal():
+            continue
+        if len(word) > 4 and word.endswith("ies"):
+            word = word[:-3] + "y"
+        elif len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+            word = word[:-1]
+        terms.add(word)
+    for match in _CJK.finditer(text):
+        term = match.group()
+        terms.update(term[index:index + 2] for index in range(len(term) - 1))
+    return terms - _PROMPT_WORDS
+
+
+def personalization_source_ids(evidence: Sequence[Evidence], query: str) -> frozenset[str]:
+    """Identify topical original turns that can anchor a user's context."""
+    topic = _topic_terms(query)
+    return frozenset(
+        item.id for item in evidence
+        if item.role in _TOPIC_SOURCE_ROLES and topic & _topic_terms(item.text)
+    )
+
+
+def personalization_events(
+    events: Sequence[Event], query: str, evidence_ids: Collection[str]
+) -> tuple[Event, ...]:
+    """Keep relevant experiences and preserve their retrieval order."""
+    topic = _topic_terms(query)
+    sources = set(evidence_ids)
+    return tuple(
+        event for event in events
+        if sources.intersection(event.evidence_ids) or topic & _topic_terms(
+            " ".join((event.summary, event.outcome or "", *event.actions, *event.entities))
+        )
+    )
+
+
+def _rank_personalization_facts(
+    facts: Sequence[FactVersion], query: str, subject: str | None,
+    attribute: str | None, leads: Mapping[str, int], allowed: Collection[str],
+) -> list[FactVersion]:
+    topic = _topic_terms(query)
+    hits = []
+    for fact in facts:
+        if fact.kind not in allowed:
+            continue
+        if (subject is not None and fact.subject != subject) or (
+            subject is None and fact.subject.casefold() in {"assistant", "system", "tool"}
+        ):
+            continue
+        if attribute is not None and fact.attribute != attribute:
+            continue
+        terms = _topic_terms(" ".join((fact.subject, fact.attribute, fact.value, *fact.scope.values())))
+        overlap = len(topic & terms)
+        lead = min((leads[source] for source in fact.evidence_ids if source in leads), default=None)
+        if overlap or lead is not None or attribute is not None:
+            hits.append((overlap, lead, fact))
+    hits.sort(
+        key=lambda hit: (hit[0], hit[1] is not None, -(hit[1] or 0), hit[2].valid_from),
+        reverse=True,
+    )
+    return [fact for _, _, fact in hits]
 
 
 def rank_facts(
@@ -152,6 +237,7 @@ def select_knowledge(
     query_object: str | None = None,
     history_limit: int = 2,
     fact_limit: int = 8,
+    personalization_leads: Mapping[str, int] | None = None,
 ) -> Selection:
     """Return answer/prior pairs, or uncertainty with raw-source IDs.
 
@@ -167,20 +253,22 @@ def select_knowledge(
         require_text(query_object, "query_object")
     groups = select_applicable(versions, as_of, context)
     allowed = _kinds(query, kind)
-    ranked = rank_facts(
-        [fact for group in groups.values() for fact in group], query, subject, attribute, leads
-    )
     if not fact_limit:
         return Selection()
     intent = _intent(query)
-    period = intent == "historical" and re.search(
-        r"\b(?:last|past)\s+(?:(?:\d+|few)\s+)?(?:days?|weeks?|months?|years?)\b|上周|上个月|去年",
-        query, re.I,
-    )
+    facts = [fact for group in groups.values() for fact in group]
+    if intent == "personalize":
+        allowed = _PERSONAL_KINDS if kind is None else allowed
+        ranked = _rank_personalization_facts(
+            facts, query, subject, attribute, personalization_leads or {}, allowed or ()
+        )
+    else:
+        ranked = rank_facts(facts, query, subject, attribute, leads)
+    period = intent == "historical" and period_reference(query)
     unresolved_reference = intent == "recall" and re.search(
         r"\b(before|after|between|prior to|last time)\b|之前|以前", query, re.I
     )
-    if intent in {"aggregate", "temporal_relation"} or period or unresolved_reference:
+    if intent in {"aggregate", "quantity_compare", "temporal_order", "temporal_relation"} or period or unresolved_reference:
         # A state slot cannot answer a sum, list, or interval between events.
         # Preserve all relevant historical sources for the answering step;
         # missing query structure is not evidence that the answer is absent.
@@ -234,7 +322,7 @@ def select_knowledge(
             break
     if not pairs and object_unresolved:
         reasons.append(f"Evidence for the requested object {query_object!r} could not be established from the structured records; consult the original messages.")
-    if not pairs and not reasons:
+    if not pairs and not reasons and intent != "personalize":
         reasons.append("No applicable structured evidence was found; consult the original messages.")
     return Selection(tuple(pairs), tuple(dict.fromkeys(reasons)), tuple(dict.fromkeys(sources)))
 

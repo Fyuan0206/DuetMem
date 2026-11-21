@@ -411,6 +411,17 @@ def score(args):
     write_json(output / "summary.json", metrics(scored, list(labels.values())))
 
 
+def summarize_results(args):
+    cognitive = read_jsonl(args.cognitive_labels) if args.cognitive_labels else None
+    report = metrics(
+        [row for path in args.results for row in read_jsonl(path)], read_jsonl(args.labels),
+        cognitive_labels=cognitive,
+    )
+    if args.cognitive_labels:
+        report["cognitive_labels_sha256"] = file_hash(args.cognitive_labels)
+    write_json(args.output, report)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -448,9 +459,10 @@ def main(argv=None):
     summarize = sub.add_parser("summarize")
     summarize.add_argument("--results", type=Path, nargs="+", required=True)
     summarize.add_argument("--labels", type=Path, required=True)
+    summarize.add_argument("--cognitive-labels", type=Path,
+                           help="Optional offline grouping from the cognitive classification JSONL")
     summarize.add_argument("--output", type=Path, required=True)
-    summarize.set_defaults(handler=lambda a: write_json(a.output, metrics(
-        [r for p in a.results for r in read_jsonl(p)], read_jsonl(a.labels))))
+    summarize.set_defaults(handler=summarize_results)
     args = parser.parse_args(argv)
     if hasattr(args, "context_limit") and (args.max_output < 1 or args.context_limit <= args.max_output or args.retries < 1):
         parser.error("Require 0 < max-output < context-limit and retries >= 1")

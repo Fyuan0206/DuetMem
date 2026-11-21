@@ -1,6 +1,7 @@
 """Assemble supported knowledge and original turns within one rendered budget."""
 
 from collections.abc import Callable, Mapping, Sequence
+from itertools import product
 
 from .models import Event, Evidence, FactBundle, Policy, Recall, require_text
 from .render import render
@@ -34,6 +35,7 @@ def assemble(
     token_budget: int | None = None,
     count_tokens: Callable[[str], int] = _estimate_tokens,
     raw_first: int = 0,
+    anchor_groups: Sequence[Sequence[Evidence]] = (),
 ) -> Recall:
     """Keep complete bundles, compatible records with sources, then raw turns.
 
@@ -98,9 +100,29 @@ def assemble(
     def fits(**overrides) -> bool:
         return token_budget is None or count_tokens(render(result(**overrides))) <= token_budget
 
-    # For evidence-heavy queries, preserve leading whole turns before letting
-    # structured records compete for the remaining space.
-    for item in raw_pool[:raw_first]:
+    # Try the best fitting pair before committing to a single long excerpt.
+    # The same turn may appear in both ranked lists and is charged once.
+    if len(anchor_groups) == 2 and all(anchor_groups):
+        raw_by_id = {item.id: item for item in raw_pool}
+        groups = [
+            [raw_by_id[item.id] for item in group if item.id in raw_by_id]
+            for group in anchor_groups
+        ]
+        pairs = sorted(
+            product(*(enumerate(group) for group in groups)),
+            key=lambda pair: (pair[0][0] + pair[1][0], max(pair[0][0], pair[1][0])),
+        )
+        for (_, first), (_, second) in pairs:
+            originals = _unique_evidence((first, second))
+            if fits(raw_evidence=originals):
+                kept_raw.extend(originals)
+                break
+
+    # Preserve leading whole turns before structured records compete for space.
+    reserved = {item.id for item in kept_raw}
+    remaining = tuple(item for item in raw_pool if item.id not in reserved)
+    lead_count = max(0, raw_first - len(kept_raw))
+    for item in remaining[:lead_count]:
         if fits(raw_evidence=[*kept_raw, item]):
             kept_raw.append(item)
         else:
@@ -152,7 +174,7 @@ def assemble(
 
     # Try to show the uncertainty alongside an original turn. If that pair
     # does not fit, preserve the turn first and retry the messages afterwards.
-    for item in raw_pool[raw_first:]:
+    for item in remaining[lead_count:]:
         proposed_raw = [*kept_raw, item]
         if not kept_notes and notes and fits(raw_evidence=proposed_raw, unsupported=notes):
             kept_raw.append(item)
