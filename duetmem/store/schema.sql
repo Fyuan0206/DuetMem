@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS duetmem_evidence (
 );
 
 CREATE INDEX IF NOT EXISTS duetmem_evidence_keywords_idx ON duetmem_evidence USING gin (keywords);
+CREATE INDEX IF NOT EXISTS duetmem_evidence_session_idx ON duetmem_evidence (bank_id, session_id);
 
 CREATE TABLE IF NOT EXISTS duetmem_events (
     bank_id text NOT NULL,

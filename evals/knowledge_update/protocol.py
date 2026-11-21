@@ -247,6 +247,22 @@ def freeze_native(item, native, *, visibility="exact"):
         selected.setdefault(turn.id, serialize(turn))
     snapshot.update(candidates=list(selected.values()), expansion="native_ranked_original_turns",
                     native_record_hash=fingerprint(native))
+    trace = native.get("trace")
+    if trace is not None and not isinstance(trace, dict):
+        raise ValueError("Native trace must be an object")
+    anchors = (trace or {}).get("anchors")
+    if anchors:
+        if not isinstance(anchors, list) or len(anchors) != 2:
+            raise ValueError("Native anchor trace must contain two groups")
+        groups = []
+        for anchor in anchors:
+            if not isinstance(anchor, dict) or not isinstance(anchor.get("merged_ids"), list):
+                raise ValueError("Native anchors require their merged ranked IDs")
+            ids = anchor["merged_ids"]
+            if any(not isinstance(source, str) or source not in selected for source in ids):
+                raise ValueError("Native anchor refers to evidence outside the frozen pool")
+            groups.append(list(dict.fromkeys(ids)))
+        snapshot["anchor_groups"] = groups
     return seal_snapshot(snapshot), labels
 
 

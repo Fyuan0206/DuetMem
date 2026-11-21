@@ -4,6 +4,7 @@ from dataclasses import asdict, replace
 from datetime import datetime
 from itertools import zip_longest
 
+from .arithmetic import arithmetic_spec, inventory_aliases, rank_operand_sources
 from .assemble import assemble
 from .extract import extraction_prompt, parse_extraction, segment_id, segments
 from .models import (
@@ -25,8 +26,12 @@ from .models import (
 from .procedure import assess
 from .query import plan_query
 from .select import (
+    FIRSTHAND_SEARCH_ROLES,
     Selection,
+    firsthand_query,
     personalization_events,
+    personalization_neighbors,
+    personalization_seeds,
     personalization_source_ids,
     rank_facts,
     select_applicable,
@@ -297,6 +302,7 @@ class DuetMem:
         token_budget: int | None = None,
         arm: str = "duetmem",
         fact_limit: int = 8,
+        anchor_groups: Sequence[Sequence[str]] = (),
     ) -> Recall:
         """Replay a caller-supplied, ranked snapshot without searching or using a model.
 
@@ -304,6 +310,7 @@ class DuetMem:
         to duetmem. FactWrite inputs to duetmem are also accepted for controlled
         fixtures and are interpreted as accepted facts. The caller constructs
         the snapshot from a single bank and the visible history before writing.
+        Pass ranked candidate IDs for each of two query anchors if available.
         """
         require_text(bank_id, "bank_id")
         _validate_recall(query, as_of, token_budget)
@@ -319,8 +326,20 @@ class DuetMem:
                 continue
             if sources.setdefault(evidence.id, evidence) != evidence:
                 raise ValueError(f"Conflicting candidate ID: {evidence.id}")
+        pinned = []
+        if anchor_groups:
+            if len(anchor_groups) != 2:
+                raise ValueError("anchor_groups must provide exactly two ranked groups")
+            candidate_ids = {item.id for item in candidates}
+            for group in anchor_groups:
+                if isinstance(group, (str, bytes)) or any(
+                    not isinstance(item_id, str) or item_id not in candidate_ids for item_id in group
+                ):
+                    raise ValueError("Each anchor group must contain IDs from the candidate pool")
+                pinned.append(tuple(sources[item_id] for item_id in dict.fromkeys(group) if item_id in sources))
         leads = {source: rank for rank, source in enumerate(sources)}
         grounded = [fact for fact in facts if all(source in sources for source in fact.evidence_ids)]
+        raw_pool = tuple(sources.values())
         plan = plan_query(query, asked_at=knowledge_cutoff or as_of)
         if arm == "latest":
             selection = select_latest(
@@ -328,9 +347,12 @@ class DuetMem:
                 leads=leads, fact_limit=fact_limit,
             )
         elif arm == "duetmem":
-            personal_leads = {
-                source: leads[source] for source in personalization_source_ids(sources.values(), query)
-            } if plan.intent == "personalize" else None
+            personal_leads = None
+            if plan.intent == "personalize":
+                seeds = personalization_seeds(raw_pool, query)
+                nearby_ids = {item.id for item in personalization_neighbors(raw_pool, seeds)}
+                personal_ids = personalization_source_ids(raw_pool, query) | nearby_ids
+                personal_leads = {source: leads[source] for source in personal_ids}
             selection = select_knowledge(
                 _versions(grounded), query, as_of=as_of,
                 context=context_values(context) if context is not None else {},
@@ -340,10 +362,11 @@ class DuetMem:
         else:
             selection = Selection()
         return assemble(
-            _bundles(selection, sources), tuple(sources.values()),
+            _bundles(selection, sources), raw_pool,
             unsupported=selection.unsupported, token_budget=token_budget,
             count_tokens=self.count_tokens,
-            raw_first=4 if plan.intent in _MULTI_EVIDENCE else 0,
+            raw_first=4 if plan.intent in _MULTI_EVIDENCE else 2 if plan.intent == "personalize" else 0,
+            anchor_groups=pinned,
         )
 
     def recall(
@@ -420,6 +443,8 @@ class DuetMem:
         pool = 4 if self.rerank else 1
         anchors = plan.subqueries if evidence_limit > 1 else ()
         anchor_vectors = [(anchor, self.embed(anchor) if self.embed else None) for anchor in anchors]
+        arithmetic = arithmetic_spec(query, intent=plan.intent, subqueries=plan.subqueries)
+        prefer_firsthand = personalize or arithmetic is not None
 
         with self.store.read_snapshot() as store:
             events = self._best(
@@ -437,6 +462,9 @@ class DuetMem:
                 requests.append(("time", query, embedding))
             requests.append(("query", query, embedding))
             sources_by_query = []
+            groups = []
+            anchor_groups = []
+            firsthand_leads = ()
             spread = plan.intent in {"aggregate", "quantity_compare"}
             for channel, terms, vector in requests:
                 limit = evidence_limit if channel == "query" else min(4, evidence_limit)
@@ -448,24 +476,75 @@ class DuetMem:
                 rank_limit = len(before_rank) if spread else limit
                 after_rank = self._best(terms, before_rank, lambda item: item.text, rank_limit)
                 selected = _spread_sessions(after_rank)[:limit] if spread else after_rank
+                firsthand_trace = None
+                if prefer_firsthand and limit and (channel == "anchor" or (channel == "query" and not anchors)):
+                    topical = firsthand_query(terms)
+                    if arithmetic is not None and (extra_terms := inventory_aliases(arithmetic)):
+                        topical = f"{topical} {extra_terms}".strip()
+                    if topical:
+                        source_limit = min(limit, 4)
+                        search_limit = source_limit * max(pool, 4 if arithmetic is not None else 2)
+                        found = store.search_evidence(
+                            bank_id, topical, vector, search_limit, as_of=visible_at,
+                            roles=FIRSTHAND_SEARCH_ROLES,
+                        )
+                        ranked = self._best(terms, found, lambda item: item.text, len(found))
+                        if arithmetic is not None and channel == "query" and vector is None and len(
+                            {item.session_id for item in ranked}
+                        ) < min(source_limit, 2):
+                            # An open count can use different names in each
+                            # session. Backfill from the original lexical terms
+                            # but still restrict authorship.
+                            extra = store.search_evidence(
+                                bank_id, terms, None, search_limit, as_of=visible_at,
+                                roles=FIRSTHAND_SEARCH_ROLES,
+                            )
+                            ranked = tuple(dict.fromkeys((*ranked, *extra)))
+                            found = tuple(dict.fromkeys((*found, *extra)))
+                        if arithmetic is not None:
+                            ranked = rank_operand_sources(arithmetic, terms, ranked)
+                        first = (_spread_sessions(ranked) if spread else ranked)[:source_limit]
+                        firsthand_trace = ("firsthand", topical, found, ranked, first)
+                        if channel == "anchor":
+                            selected = tuple(dict.fromkeys((*first[:2], *selected, *first)))[:limit]
+                        else:
+                            firsthand_leads = first
                 sources_by_query.append((channel, terms, before_rank, after_rank, selected))
-
-            groups = [selected for _, _, _, _, selected in sources_by_query]
-            anchor_groups = [selected for channel, _, _, _, selected in sources_by_query if channel == "anchor"]
+                if firsthand_trace is not None:
+                    sources_by_query.append(firsthand_trace)
+                groups.append(selected)
+                if channel == "anchor":
+                    anchor_groups.append(selected)
             if anchor_groups:
                 # A shared hit should not consume an anchor's slot and let
                 # the unrestricted lane displace its next relevant turn.
                 leading = _merge_hits(anchor_groups, len(anchor_groups))
                 matches = _merge_hits([(item,) for item in leading] + groups, evidence_limit)
+            elif firsthand_leads:
+                matches = _merge_hits([(item,) for item in firsthand_leads] + groups, evidence_limit)
             elif spread:
                 combined = _merge_hits(groups, sum(map(len, groups)))
                 matches = _spread_sessions(combined)[:evidence_limit]
             else:
                 matches = _merge_hits(groups, evidence_limit)
-            leads = {item.id: position for position, item in enumerate(matches)}
+            nearby_ids = set()
             personal_leads = None
             if personalize:
-                personal_ids = personalization_source_ids(matches, query)
+                seeds = personalization_seeds(matches, query)
+                if seeds and evidence_limit > 1:
+                    nearby = store.nearby_user_evidence(
+                        bank_id, [item.id for item in seeds], as_of=visible_at,
+                    )
+                    linked = personalization_neighbors(nearby, seeds)
+                    nearby_ids = {item.id for item in linked}
+                    already_matched = {item.id for item in matches}
+                    new = tuple(item for item in linked if item.id not in already_matched)
+                    if new:
+                        matches = _merge_hits((seeds[:1], new[:2], matches), evidence_limit)
+                    sources_by_query.append(("personal_context", query, nearby, linked, new[:2]))
+            leads = {item.id: position for position, item in enumerate(matches)}
+            if personalize:
+                personal_ids = personalization_source_ids(matches, query) | (nearby_ids & leads.keys())
                 events = personalization_events(events, query, personal_ids)
                 personal_leads = {source: leads[source] for source in personal_ids}
             for position, event in enumerate(events):
@@ -549,7 +628,7 @@ class DuetMem:
             policy_evidence={policy: tuple(evidence_by_id[source] for source in ids if source in evidence_by_id)
                              for policy, ids in policy_sources.items()},
             unsupported=selection.unsupported, token_budget=token_budget, count_tokens=self.count_tokens,
-            raw_first=4 if complex_query else 1 if (personalize or time_range is not None) else 0,
+            raw_first=4 if complex_query else 2 if personalize else 1 if time_range is not None else 0,
             anchor_groups=anchor_groups,
         )
         if trace is not None:

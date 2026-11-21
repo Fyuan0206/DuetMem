@@ -108,11 +108,43 @@ class QueryPlanTests(unittest.TestCase):
         pair = plan_query("How much more expensive was the taxi ride than the train fare?", asked_at=ASKED)
         self.assertEqual(pair.subqueries, ("the taxi ride", "the train fare"))
 
+    def test_combined_explicit_operands_use_separate_verbatim_anchors(self):
+        for question, expected in (
+            ("What is the total amount I spent on the designer handbag and high-end skincare products?",
+             ("the designer handbag", "high-end skincare products")),
+            ("What is the combined cost of the tickets and the hotel?", ("the tickets", "the hotel")),
+            ("How much did I spend in total on food and lodging?", ("food", "lodging")),
+        ):
+            with self.subTest(question=question):
+                plan = plan_query(question, asked_at=ASKED)
+                self.assertEqual(plan.intent, "aggregate")
+                self.assertEqual(plan.subqueries, expected)
+        for question in (
+            "How many fish are there in total in both of my aquariums?",
+            "How many projects have I been working on simultaneously, excluding my thesis?",
+            "What is the total amount I spent on food and lodging and flights?",
+            "What is the total amount I spent on food and lodging or tickets?",
+            "What is the sum of these and those?",
+        ):
+            with self.subTest(question=question):
+                plan = plan_query(question, asked_at=ASKED)
+                self.assertEqual(plan.intent, "aggregate")
+                self.assertFalse(plan.subqueries)
+
+    def test_savings_anchors_put_the_proposed_option_before_the_baseline(self):
+        plan = plan_query(
+            "How much will I save by taking the bus from the airport to my hotel instead of a taxi?",
+            asked_at=ASKED,
+        )
+        self.assertEqual(plan.intent, "quantity_compare")
+        self.assertEqual(plan.subqueries, ("the bus from the airport to my hotel", "a taxi"))
+
     def test_recommendation_request_differs_from_recall(self):
         for question, intent in (
             ("Can you suggest accessories for my camera?", "personalize"),
             ("My kitchen is messy again. Any tips?", "personalize"),
             ("What should I serve with my homegrown herbs?", "personalize"),
+            ("I've been sneezing quite a bit lately. Do you think it might be my living room?", "personalize"),
             ("What camera did you previously suggest for me?", "recall"),
             ("Can you repeat the tips you recommended for me last month?", "historical"),
             ("Can you recommend a camera?", "current"),

@@ -34,12 +34,24 @@ _PROMPT_WORDS = frozenset("""
     these they think this those time to today too trying up use using want was
     way we were what when where which who will with would you your advice better
     idea ideas lately tip tips planning related interesting useful user around
+    actually also been find last month some week weekend
     一下 一个 一些 可以 能不 不能 推荐 建议 如何 怎么 怎样 想要 有没有 有没 没有
     帮我 适合 的话 最近 觉得 什么 哪些 是否 应该 能否 我的 我想 我该 我有
 """.split())
 _PERSONAL_KINDS = frozenset({"fact", "state", "preference", "constraint"})
 _TOPIC_SOURCE_ROLES = frozenset({"user", "tool", "feedback"})
+FIRSTHAND_SEARCH_ROLES = tuple(sorted(_TOPIC_SOURCE_ROLES))
+_SEARCH_FILLER = _PROMPT_WORDS | frozenset(
+    "amount both did doing excluding much many really simultaneously spend spent total".split()
+)
 _CJK = re.compile(r"[\u3400-\u9fff]+")
+
+
+def firsthand_query(text: str) -> str:
+    """Keep original topic words for full-text search, without English prompt filler."""
+    return " ".join(dict.fromkeys(
+        token for token in re.findall(r"[^\W_]+", text.casefold()) if token not in _SEARCH_FILLER
+    ))
 
 
 def _topic_terms(text: str) -> set[str]:
@@ -66,6 +78,32 @@ def personalization_source_ids(evidence: Sequence[Evidence], query: str) -> froz
     return frozenset(
         item.id for item in evidence
         if item.role in _TOPIC_SOURCE_ROLES and topic & _topic_terms(item.text)
+    )
+
+
+def personalization_seeds(evidence: Sequence[Evidence], query: str) -> tuple[Evidence, ...]:
+    """Choose up to two topic-matched turns from which to read adjacent context."""
+    topic = _topic_terms(query)
+    matched = tuple(item for item in evidence if topic & _topic_terms(item.text))
+    first_hand = tuple(item for item in matched if item.role in _TOPIC_SOURCE_ROLES)
+    return (*first_hand, *(item for item in matched if item.role == "assistant"))[:2]
+
+
+def personalization_neighbors(
+    evidence: Sequence[Evidence], seeds: Sequence[Evidence],
+) -> tuple[Evidence, ...]:
+    """Keep nearby user turns only when they share a meaningful seed topic."""
+    seed_terms = [(item, _topic_terms(item.text)) for item in seeds]
+    return tuple(
+        item for item in evidence
+        if item.role == "user" and re.fullmatch(r"[0-9]{1,12}", item.turn_id)
+        and any(
+            item.session_id == seed.session_id
+            and re.fullmatch(r"[0-9]{1,12}", seed.turn_id)
+            and 1 <= abs(int(item.turn_id) - int(seed.turn_id)) <= 2
+            and _topic_terms(item.text) & terms
+            for seed, terms in seed_terms
+        )
     )
 
 

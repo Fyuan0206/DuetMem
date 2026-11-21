@@ -84,6 +84,36 @@ policy used to freeze the pools. Capture recomputes candidates with V0.2 recall
 even when the bank was built by V0.1. The captured render is diagnostic, while
 the answer arms use the shared tokenizer to enforce their precise budget.
 
+## Answer policy and independent review
+
+`run` defaults to `--answer-policy grounded`. It chooses an answering mode from
+the question and time. Personalization uses a separate prompt that asks for
+a recommendation, its personal basis, and any unverified conditions. Supported
+arithmetic questions use model-assisted operand extraction from the final prompt
+and a deterministic computation. The output records the arithmetic specification,
+validated operands, source IDs and gaps. A required operand missing from the
+prompt produces a partial or insufficient-evidence result. Other aggregate and
+temporal comparisons use a prompt that asks the model to account for each item,
+the requested scope and a possible gap.
+
+Use `--answer-policy legacy` to keep the generic answer prompt on the same
+candidate input. Compare policies in separate run and summary directories.
+Keep the candidate pool, selector settings, answer model, output cap and token
+budget fixed. For prompt-only attribution, also check that the included evidence
+IDs and excerpts match. `--prepare-only` exposes the selected prompt and modes
+without calling the answer or extraction model. `--byte-count` is an offline
+budget diagnostic.
+
+Native captures can preserve the ranked IDs for separate evidence anchors after
+freezing. All imported IDs must refer to the same verified original turns.
+An archived pool can only supply turns available in that pool.
+
+The separate `python -B -m evals.knowledge_update.audit` command exports blinded
+review packets and joins review decisions into a new report. The original
+`unified-v1` judgement stays in the record. Unambiguous numeric equivalence is
+reported as independent evidence for review. Run `audit export --help` and
+`audit collect --help` for the file arguments.
+
 For each frozen source, run `raw` and `duetmem` with the same tokenizer, model,
 query plan, template and budget, then score and summarize all four outputs:
 

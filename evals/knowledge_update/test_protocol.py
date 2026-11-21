@@ -1,14 +1,19 @@
 import json
 from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from .fixtures import smoke
 from .protocol import (
     ARCHIVE, DATASET, fingerprint, freeze_native, freeze_question, json_ready, json_text,
-    load_archive, metrics, sufficient,
+    load_archive, metrics, read_jsonl, sufficient, write_jsonl,
 )
-from .runner import load_judge, parse_answer, prepare, resolve_query_spec, validate_cached_claims
+from .runner import (
+    SYSTEM, answer_request, load_judge, main, parse_answer, prepare, resolve_query_spec,
+    validate_cached_claims,
+)
 
 
 def optional_archive_readable():
@@ -33,6 +38,100 @@ def example():
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_personalized_request_uses_conditional_template_at_assembly(self):
+        item, archived = example()
+        item["question"] = archived["question"] = (
+            "I've been feeling nostalgic lately. Do you think it would be a good idea "
+            "to attend my high school reunion?"
+        )
+        item["haystack_sessions"][1][0]["content"] = "I loved the high school debate team."
+        snapshot, _ = freeze_question(item, archived)
+        mode, builder, arithmetic = answer_request(snapshot, "grounded")
+        count = lambda messages: len(json_text(messages).encode("utf-8"))
+        recalled, messages, actual = prepare(
+            snapshot, {}, "raw", count, 3000, messages_for=builder,
+        )
+        self.assertEqual(mode, "personalize")
+        self.assertIsNone(arithmetic)
+        self.assertIn("form a new recommendation", messages[0]["content"])
+        self.assertIn("give a conditional recommendation", messages[0]["content"])
+        self.assertIn("I loved the high school debate team.", messages[1]["content"])
+        self.assertIn("test:s2:0", {item.id for item in recalled.evidence})
+        self.assertEqual(count(messages), actual)
+        self.assertEqual(answer_request(snapshot, "legacy")[1](snapshot, "")[0]["content"], SYSTEM)
+
+    def test_named_total_routes_to_operand_extraction(self):
+        item, archived = example()
+        item["question"] = archived["question"] = (
+            "What is the total amount I spent on the designer handbag and high-end skincare products?"
+        )
+        snapshot, _ = freeze_question(item, archived)
+        mode, builder, arithmetic = answer_request(snapshot, "grounded")
+        self.assertEqual(mode, "arithmetic")
+        self.assertIsNotNone(arithmetic)
+        messages = builder(snapshot, "[test:s2:0] I bought skincare products for $500.")
+        self.assertIn("[test:s2:0]", messages[-1]["content"])
+        self.assertNotIn("gold-only", json_text(messages))
+
+    def test_open_aggregate_uses_evidence_completion_instructions(self):
+        item, archived = example()
+        item["question"] = archived["question"] = "How many books did I read over the summer?"
+        snapshot, _ = freeze_question(item, archived)
+        mode, builder, arithmetic = answer_request(snapshot, "grounded")
+        self.assertEqual(mode, "integrate")
+        self.assertIsNone(arithmetic)
+        self.assertIn("subtotal", builder(snapshot, "")[0]["content"])
+
+    def test_run_computes_total_after_one_operand_extraction(self):
+        item, archived = example()
+        item["question"] = archived["question"] = (
+            "What is the total amount I spent on the designer handbag and high-end skincare products?"
+        )
+        first = "I spent $800 on a designer handbag."
+        second = "I paid $500 for high-end skincare products."
+        item["haystack_sessions"][0][0]["content"] = first
+        item["haystack_sessions"][1][0]["content"] = second
+        snapshot, _ = freeze_question(item, archived)
+        payload = {"operands": [
+            {"source_id": "test:s1:0", "quote": first, "item": "designer handbag",
+             "amount": "$800", "slot": 0, "group": None},
+            {"source_id": "test:s2:0", "quote": second, "item": "high-end skincare products",
+             "amount": "$500", "slot": 1, "group": None},
+        ]}
+        client = Mock()
+        client.complete.side_effect = lambda messages, qid, phase, parse: parse(json.dumps(payload))
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            write_jsonl(root / "inputs.jsonl", [snapshot])
+            with (
+                patch("evals.knowledge_update.runner.Client", return_value=client),
+                patch("evals.knowledge_update.runner.tokenizer_counter", return_value=lambda m: len(json_text(m))),
+                patch("evals.knowledge_update.runner.model_manifest", return_value={}),
+            ):
+                main(["run", "--inputs", str(root), "--output", str(root / "run"), "--arm", "raw",
+                      "--tokenizer", str(root)])
+            row, = read_jsonl(root / "run/predictions.jsonl")
+        self.assertEqual(client.complete.call_count, 1)
+        self.assertEqual(client.complete.call_args.args[2], "extract_operands")
+        self.assertEqual(row["arithmetic_result"]["value"], "1300")
+        self.assertEqual(row["arithmetic_result"]["status"], "complete")
+        self.assertEqual(row["cited_evidence_ids"], ["test:s1:0", "test:s2:0"])
+        self.assertFalse(row["abstain"])
+
+    def test_native_frozen_input_retains_only_verified_anchor_ids(self):
+        item, archived = example()
+        frozen, _ = freeze_question(item, archived)
+        native = {
+            "question_id": item["question_id"], "question": item["question"],
+            "candidates": frozen["candidates"],
+            "trace": {"anchors": [{"merged_ids": ["test:s1:1"]}, {"merged_ids": ["test:s2:0"]}]},
+        }
+        snapshot, _ = freeze_native(item, native)
+        self.assertEqual(snapshot["anchor_groups"], [["test:s1:1"], ["test:s2:0"]])
+        native["trace"]["anchors"][1]["merged_ids"] = ["outside-history"]
+        with self.assertRaisesRegex(ValueError, "outside the frozen pool"):
+            freeze_native(item, native)
+
     def test_eight_selector_fixtures(self):
         self.assertEqual(smoke()["passed"], 8)
 

@@ -59,7 +59,8 @@ def _personalized_request(question: str) -> bool:
         r"\b(?:can|could|would|will) you (?:please )?(?:recommend|suggest|advise|help (?:me|us) (?:decide|choose|pick))\b"
         r"|\b(?:any|some) (?:\w+ )?(?:tips|ideas|advice|suggestions?|recommendations?)\b"
         r"|^\s*what should (?:I|we) (?:do|serve|choose|buy|try|watch|read|visit|use|pack|start)\b"
-        r"|\b(?:would be a good idea|what do you think)\b",
+        r"|\b(?:would be a good idea|what do you think)\b"
+        r"|\bdo you think (?:it|this|that|they) (?:might|could|would) (?:be|help|work)\b",
         question, re.I,
     ))
 
@@ -257,6 +258,14 @@ def _anchors(question: str, intent: str) -> tuple[str, ...]:
             )
         if not match or re.search(r"\bor\b", match[1] + " " + match[2], re.I):
             return ()
+    elif intent == "aggregate":
+        # Split explicitly coordinated operands of a combined quantity. Leave
+        # open inventories, competing alternatives, and lists intact.
+        match = re.search(
+            r"\b(?:spent|spend|paid|pay)\s+(?:in total\s+)?(?:on|for)\s+([^,;]+?)\s+and\s+([^,;]+?)[?!.]*$"
+            r"|\b(?:sum|total|combined (?:cost|amount|weight|distance))\s+of\s+([^,;]+?)\s+and\s+([^,;]+?)[?!.]*$",
+            question, re.I,
+        )
     elif intent in {"temporal_relation", "quantity_compare"}:
         match = re.search(r"\bbetween\s+(.+?)\s+and\s+(.+?)[?!.]*$", question, re.I)
         if match and re.search(r"\band\b", match[1] + " " + match[2], re.I):
@@ -264,7 +273,10 @@ def _anchors(question: str, intent: str) -> tuple[str, ...]:
         if not match and intent == "quantity_compare":
             match = re.search(
                 r"\bhow much (?:more|less)(?: (?:expensive|costly))? (?:is|are|was|were) "
-                r"(.+?)\s+(?:than|compared to)\s+(.+?)[?!.]*$",
+                r"(.+?)\s+(?:than|compared to)\s+(.+?)[?!.]*$"
+                r"|\bhow much (?:will|would|could|did) (?:I|we|you) save by "
+                r"(?:taking|using|choosing|booking|buying|purchasing)\s+"
+                r"(.+?)\s+(?:instead of|rather than)\s+(.+?)[?!.]*$",
                 question, re.I,
             )
         elif not match:
@@ -282,6 +294,12 @@ def _anchors(question: str, intent: str) -> tuple[str, ...]:
     # Both anchors are verbatim question spans. Reject empty or identical
     # choices before making an independent search for each span.
     anchors = tuple(value.strip(" \t\r\n?!.") for value in match.groups() if value is not None)
+    if intent == "aggregate" and any(
+        re.search(r"\b(?:and|or|except|excluding|versus|whereas)\b", value, re.I)
+        or re.fullmatch(r"(?:(?:the|my|our)\s+)?(?:it|them|this|that|these|those|both)(?:\s+ones?)?", value, re.I)
+        for value in anchors
+    ):
+        return ()
     if intent == "temporal_relation" and any(
         len(value.split()) < 2 or re.fullmatch(r"(?:I|we|you|they|he|she) \w+ (?:it|them|that)", value, re.I)
         for value in anchors

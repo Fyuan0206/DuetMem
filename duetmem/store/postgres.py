@@ -899,6 +899,39 @@ class PostgresStore:
         with self._connect() as connection:
             return self._evidence(connection, bank_id, ids)
 
+    def nearby_user_evidence(
+        self, bank_id: str, seed_ids: Sequence[str], *, as_of: datetime,
+    ) -> tuple[Evidence, ...]:
+        """Read nearby original user turns in the same visible numbered session."""
+        if not seed_ids:
+            return ()
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT {", ".join(f"nearby.{name}" for name in _EVIDENCE_FIELDS.split(", "))}
+                FROM unnest(%s::text[]) WITH ORDINALITY AS seeds(id, position)
+                JOIN duetmem_evidence AS seed ON seed.id = seeds.id AND seed.bank_id = %s
+                CROSS JOIN LATERAL (
+                    SELECT * FROM (
+                        SELECT {_EVIDENCE_FIELDS}, CASE
+                            WHEN turn_id ~ '^[0-9]{{1,12}}$' AND seed.turn_id ~ '^[0-9]{{1,12}}$'
+                                THEN abs(turn_id::bigint - seed.turn_id::bigint)
+                            END AS distance
+                        FROM duetmem_evidence
+                        WHERE bank_id = seed.bank_id AND session_id = seed.session_id
+                            AND role = 'user' AND recorded_at <= %s
+                    ) AS adjacent
+                    WHERE distance BETWEEN 1 AND 2
+                    ORDER BY distance, id LIMIT 4
+                ) AS nearby
+                WHERE seed.recorded_at <= %s
+                ORDER BY seeds.position, nearby.distance, nearby.id
+                """,
+                (list(seed_ids), bank_id, as_of, as_of),
+            ).fetchall()
+        unique = {row["id"]: Evidence(**row) for row in rows}
+        return tuple(unique.values())
+
     @staticmethod
     def _evidence(connection, bank_id: str, ids: Sequence[str]) -> tuple[Evidence, ...]:
         item_ids = list(ids)
@@ -921,6 +954,7 @@ class PostgresStore:
         *,
         as_of: datetime | None = None,
         time_range: tuple[datetime, datetime] | None = None,
+        roles: Sequence[str] | None = None,
     ) -> tuple[Evidence, ...]:
         if type(limit) is not int or limit < 0:
             raise ValueError("Evidence search limit must be a nonnegative integer")
@@ -936,13 +970,15 @@ class PostgresStore:
                     SELECT %s::text AS bank, %s::timestamptz AS as_of,
                         websearch_to_tsquery('simple'::regconfig, %s) AS terms,
                         %s::vector(384) AS query_vector,
-                        %s::timestamptz AS range_start, %s::timestamptz AS range_end
+                        %s::timestamptz AS range_start, %s::timestamptz AS range_end,
+                        %s::text[] AS search_roles
                 ), by_keyword AS (
                     SELECT id, row_number() OVER (
                         ORDER BY ts_rank_cd(keywords, terms) DESC, id
                     ) AS position
                     FROM duetmem_evidence, params
                     WHERE bank_id = bank AND keywords @@ terms
+                        AND (search_roles IS NULL OR role = ANY(search_roles))
                         AND (as_of IS NULL OR recorded_at <= as_of)
                         AND (range_start IS NULL OR COALESCE(occurred_at, recorded_at)
                             BETWEEN range_start AND range_end)
@@ -953,6 +989,7 @@ class PostgresStore:
                     ) AS position
                     FROM duetmem_evidence, params
                     WHERE bank_id = bank AND embedding IS NOT NULL AND query_vector IS NOT NULL
+                        AND (search_roles IS NULL OR role = ANY(search_roles))
                         AND (as_of IS NULL OR recorded_at <= as_of)
                         AND (range_start IS NULL OR COALESCE(occurred_at, recorded_at)
                             BETWEEN range_start AND range_end)
@@ -968,6 +1005,7 @@ class PostgresStore:
                 WHERE id = evidence_id AND bank_id = bank
                 ORDER BY score DESC, id LIMIT %s
                 """,
-                (bank_id, as_of, terms, vector, start, end, limit, limit, limit),
+                (bank_id, as_of, terms, vector, start, end,
+                 None if roles is None else list(roles), limit, limit, limit),
             ).fetchall()
         return tuple(Evidence(**row) for row in rows)

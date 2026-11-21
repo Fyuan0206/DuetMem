@@ -716,6 +716,34 @@ class PostgresTests(unittest.TestCase):
         self.assertFalse(self.store.search_evidence(self.bank, "workshop", None, 8, as_of=MAY_27))
         self.assertEqual(self.store.search_evidence(self.bank, "workshop", None, 8, as_of=MAY_29), (report,))
 
+    def test_nearby_user_evidence_is_bounded_to_numbered_visible_turns_in_bank(self):
+        seed = Evidence("seed", "session", "2", "user", "The workshop was a language exchange.", MAY_27)
+        nearby = Evidence("nearby", "session", "0", "user", "I practice French.", MAY_25)
+        self.memory.retain(self.bank, evidence=[
+            seed, nearby,
+            Evidence("assistant", "session", "3", "assistant", "A reply.", MAY_25),
+            Evidence("future", "session", "4", "user", "I switched groups.", MAY_29),
+            Evidence("far", "session", "9", "user", "I practice German.", MAY_25),
+            Evidence("opaque", "session", "an-opaque-id", "user", "A turn with no numeric position.", MAY_25),
+            Evidence("other-session", "elsewhere", "3", "user", "I practice Italian.", MAY_25),
+        ])
+        self.memory.retain(str(uuid4()), evidence=[
+            seed, Evidence("other-bank", "session", "3", "user", "Someone else.", MAY_25),
+        ])
+        self.assertEqual(self.store.nearby_user_evidence(self.bank, [seed.id], as_of=MAY_27), (nearby,))
+        self.assertEqual(self.store.nearby_user_evidence(self.bank, [seed.id], as_of=MAY_25), ())
+
+    def test_evidence_role_filter_only_limits_the_requested_search(self):
+        firsthand = Evidence("firsthand", "session", "0", "user", "The workshop went well.", MAY_25)
+        guide = Evidence("guide", "session", "1", "assistant", "Workshop " * 20, MAY_25)
+        future = Evidence("future", "session", "2", "user", "I attended a second workshop.", MAY_29)
+        self.memory.retain(self.bank, evidence=[firsthand, guide, future])
+        self.assertEqual(self.store.search_evidence(
+            self.bank, "workshop", None, 8, as_of=MAY_27, roles=("user",),
+        ), (firsthand,))
+        self.assertEqual(set(self.store.search_evidence(self.bank, "workshop", None, 8, as_of=MAY_27)),
+                         {firsthand, guide})
+
     def test_scoped_original_search_preserves_late_reports_and_visibility(self):
         report = replace(evidence("reported-later", "I attended the workshop.", MAY_27),
                          occurred_at=MAY_25)
