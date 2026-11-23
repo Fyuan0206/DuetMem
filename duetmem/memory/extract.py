@@ -323,6 +323,7 @@ def parse_extraction(
         refused.extend(item for item in repairing if item.kind == "procedure")
     retold: dict[str, tuple[str, ...]] = {}
     experiences: dict[str, Event] = {}
+    uncited_event_refs: set[str] = set()
     reported: dict[str, tuple[str, dict]] = {}
 
     def refuse(kind: str, entry, reason) -> None:
@@ -332,12 +333,16 @@ def parse_extraction(
     for position, entry in enumerate(entries["events"], 1):
         try:
             item = _object(entry)
-            turns = _cited(item, segment)
-            sources = tuple(turn.id for turn in turns)
             ref = item.get("ref")
             if ref is None:
                 ref = f"e{position}"
             require_text(ref, "event ref")
+            try:
+                turns = _cited(item, segment)
+            except ValueError:
+                uncited_event_refs.add(ref)
+                raise
+            sources = tuple(turn.id for turn in turns)
             if ref in known:
                 retold[ref] = tuple(dict.fromkeys((*retold.get(ref, ()), *sources)))
                 experiences[ref] = known[ref]
@@ -379,10 +384,34 @@ def parse_extraction(
         try:
             item = _object(entry)
             turns = _cited(item, segment)
-            origin = experience(item)
             value = item.get("value")
+            if type(value) in (int, float):
+                value = str(value)
             said = max(turn.recorded_at for turn in turns)
             since = _time(item.get("valid_from"), zone)
+            # Only the user, a tool or feedback can state something outright.
+            firsthand = [turn for turn in turns if turn.role in _FIRSTHAND_ROLES]
+            source = "explicit" if item.get("source") == "explicit" and firsthand else "inferred"
+            try:
+                origin = experience(item)
+            except ValueError:
+                ref = item.get("event")
+                if (
+                    not isinstance(ref, str) or ref not in uncited_event_refs
+                    or source != "explicit" or since is None
+                    or not isinstance(value, str) or not value.strip()
+                ):
+                    raise
+                # A claim may stand on its own dated firsthand citation. Never
+                # borrow a timestamp or support from the refused event.
+                phrase = " ".join(value.casefold().split())
+                quoted_value = re.compile(rf"(?<!\w){re.escape(phrase)}(?!\w)")
+                if not any(
+                    since <= turn.recorded_at and quoted_value.search(" ".join(turn.text.casefold().split()))
+                    for turn in firsthand
+                ):
+                    raise
+                origin = None
             if since is None:
                 # Knowledge drawn from an experience holds from when it happened, so a
                 # retold experience does not displace what was learned after it.
@@ -390,15 +419,12 @@ def parse_extraction(
             claim = FactWrite(
                 subject=item.get("subject"),
                 attribute=item.get("attribute"),
-                value=str(value) if type(value) in (int, float) else value,
+                value=value,
                 valid_from=since,
                 evidence_ids=tuple(turn.id for turn in turns),
                 scope=_mapping(item.get("scope")),
                 kind=item.get("kind") or "fact",
             )
-            # Only the user, a tool or feedback can state something outright.
-            firsthand = any(turn.role in _FIRSTHAND_ROLES for turn in turns)
-            source = "explicit" if item.get("source") == "explicit" and firsthand else "inferred"
             identifier = f"{prefix}/c{position}"
             observations.append(
                 Observation(identifier, origin.id if origin else identifier, claim, source)

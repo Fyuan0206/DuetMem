@@ -8,7 +8,7 @@
 
 本阶段维持现有嵌入和重排配置。原文落库与抽取事务拆分、Qwen3-4B 检索、带干扰的完整历史、遗忘、`reflect` 和程序性策略正式评测列为后续工作。现有写入、更新和程序性接口纳入回归检查，评测统一设 `policy_limit=0`。
 
-在答案相关会话版本上，RAW-RAG 总体答对 445/500，知识更新答对 72/78。Mem0 在知识更新答对 71/78，覆盖了 RAW-RAG 错的全部 6 题，其中 3 题涉及错误前提。这 6 题用于开发诊断。 [核心设计和复现口径](../DuetMem_核心框架设计.md) · [RAW-RAG 逐题](../../实验/results/RAW-RAG/longmemeval/qwen9b-20261116/final-results.jsonl) · [Mem0 逐题](../../实验/results/Mem0/longmemeval/qwen9b-oss-20261113/final-results.jsonl)
+在答案相关会话版本上，RAW-RAG 总体答对 445/500，知识更新答对 72/78。Mem0 在知识更新答对 71/78，覆盖了 RAW-RAG 错的全部 6 题，其中 3 题涉及错误前提。这 6 题用于开发诊断。 [核心设计](docs/architecture.md) · [实验口径与历史结果](docs/benchmarks.md)
 
 ## 2. 工作记忆与预算
 
@@ -49,7 +49,7 @@ flowchart LR
 
 ## 4. 共享原文候选和三组对照
 
-从 RAW-RAG 归档把 78 道知识更新原题的 `retrieved` 窗口还原为有序完整回合。核对窗口终点及展开规则，固定题号、候选排名、窗口到回合映射、回合 ID、日期、角色和内容指纹。重叠窗口按同一回合 ID 去重，三组使用同一份展开结果。候选缺失或映射校验失败记为输入错误。 [RAW-RAG 归档](../../实验/results/RAW-RAG/longmemeval/qwen9b-20261116/final-results.jsonl) · [原文装配驱动](../../实验/results/RAW-RAG/longmemeval/run_raw_rag.py)
+从 RAW-RAG 归档把 78 道知识更新原题的 `retrieved` 窗口还原为有序完整回合。核对窗口终点及展开规则，固定题号、候选排名、窗口到回合映射、回合 ID、日期、角色和内容指纹。重叠窗口按同一回合 ID 去重，三组使用同一份展开结果。候选缺失或映射校验失败记为输入错误。 [候选冻结与输入格式](evals/knowledge_update/README.md#candidate-fidelity-and-label-isolation)
 
 通过 `recall_from_candidates(bank_id, query, candidates, facts, ...)` 注入冻结候选。既有 `search_evidence` 保留给日常调用和后续长历史实验。评测在同一原文池内读取已人工核对或同一次 Qwen 抽取生成的事实，结构化结论的来源也必须在池内。
 

@@ -82,6 +82,49 @@ class ProtocolTests(unittest.TestCase):
         self.assertIsNone(arithmetic)
         self.assertIn("subtotal", builder(snapshot, "")[0]["content"])
 
+    def test_temporal_answer_anchors_relative_dates_to_their_own_reference(self):
+        item, archived = example()
+        item["question"] = archived["question"] = "Who did I meet with during the lunch last Tuesday?"
+        item["question_date"] = "2023/04/18 (Tue) 12:00"
+        item["haystack_dates"] = ["2023/04/10 (Mon) 12:00", "2023/04/11 (Tue) 12:00"]
+        item["haystack_sessions"][1][0]["content"] = "I caught up with Emma over lunch today."
+        snapshot, _ = freeze_question(item, archived)
+
+        mode, builder, arithmetic = answer_request(snapshot, "grounded")
+        count = lambda messages: len(json_text(messages).encode("utf-8"))
+        _, messages, actual = prepare(snapshot, {}, "raw", count, 3000, messages_for=builder)
+
+        self.assertEqual(mode, "temporal")
+        self.assertIsNone(arithmetic)
+        self.assertIn("against that turn's session date", messages[0]["content"])
+        self.assertIn("Calendar hint from the question: 2023-04-11", messages[1]["content"])
+        self.assertIn("I caught up with Emma over lunch today.", messages[1]["content"])
+        self.assertEqual(actual, count(messages))
+
+    def test_temporal_order_checks_dates_without_inventing_a_window(self):
+        snapshot = {"question": "Which device did I set up first, the thermostat or the router?",
+                    "as_of": "2023-03-01T00:00:00+00:00"}
+
+        mode, builder, arithmetic = answer_request(snapshot, "grounded")
+        messages = builder(snapshot, "The router was set up January 15. The thermostat February 10.")
+
+        self.assertEqual(mode, "temporal")
+        self.assertIsNone(arithmetic)
+        self.assertIn("check the ordering or interval", messages[0]["content"])
+        self.assertNotIn("Calendar hint", messages[1]["content"])
+
+    def test_grounded_lookup_prioritizes_the_requested_detail(self):
+        snapshot = {"question": "What type of bulb did I replace in my bedside lamp?",
+                    "as_of": "2023-03-01T00:00:00+00:00"}
+        _, grounded, _ = answer_request(snapshot, "grounded")
+        _, legacy, _ = answer_request(snapshot, "legacy")
+
+        prompt = grounded(snapshot, "I have been using a Philips LED bulb in my bedside lamp.")[0]["content"]
+
+        self.assertIn("Answer the exact question", prompt)
+        self.assertIn("details the question did not request", prompt)
+        self.assertEqual(legacy(snapshot, "")[0]["content"], SYSTEM)
+
     def test_run_computes_total_after_one_operand_extraction(self):
         item, archived = example()
         item["question"] = archived["question"] = (
@@ -109,7 +152,7 @@ class ProtocolTests(unittest.TestCase):
                 patch("evals.knowledge_update.runner.model_manifest", return_value={}),
             ):
                 main(["run", "--inputs", str(root), "--output", str(root / "run"), "--arm", "raw",
-                      "--tokenizer", str(root)])
+                      "--tokenizer", str(root), "--answer-policy", "grounded"])
             row, = read_jsonl(root / "run/predictions.jsonl")
         self.assertEqual(client.complete.call_count, 1)
         self.assertEqual(client.complete.call_args.args[2], "extract_operands")
@@ -117,6 +160,108 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(row["arithmetic_result"]["status"], "complete")
         self.assertEqual(row["cited_evidence_ids"], ["test:s1:0", "test:s2:0"])
         self.assertFalse(row["abstain"])
+
+    def test_verified_arithmetic_runs_program_result_and_records_evidence(self):
+        item, archived = example()
+        item["question"] = archived["question"] = (
+            "What is the total amount I spent on the designer handbag and high-end skincare products?"
+        )
+        item["haystack_sessions"][0][0]["content"] = "I spent $800 on a designer handbag."
+        item["haystack_sessions"][1][0]["content"] = "I paid $500 for high-end skincare products."
+        snapshot, _ = freeze_question(item, archived)
+        client = Mock()
+
+        def complete(messages, qid, phase, parse):
+            self.assertEqual(phase, "bind_arithmetic_operands")
+            choices = json.loads(messages[-1]["content"].split("\n\nMemory:\n", 1)[0])["mentions"]
+            ids = {mention["amount"]: mention["id"] for mention in choices}
+            return parse(json.dumps({"bindings": [
+                {"mention_id": ids["$800"], "slot": 0}, {"mention_id": ids["$500"], "slot": 1},
+            ]}))
+
+        client.complete.side_effect = complete
+        with (
+            TemporaryDirectory() as scratch,
+            patch("evals.knowledge_update.runner.Client", return_value=client),
+            patch("evals.knowledge_update.runner.tokenizer_counter", return_value=lambda m: len(json_text(m))),
+            patch("evals.knowledge_update.runner.model_manifest", return_value={}),
+        ):
+            root = Path(scratch)
+            write_jsonl(root / "inputs.jsonl", [snapshot])
+            main(["run", "--inputs", str(root), "--output", str(root / "run"), "--arm", "raw",
+                  "--tokenizer", str(root)])
+            row, = read_jsonl(root / "run/predictions.jsonl")
+        self.assertEqual(row["answer_policy"], "verified")
+        self.assertEqual(row["answer_path"], "verified")
+        self.assertEqual(row["verification_status"], "complete")
+        self.assertEqual(row["arithmetic_result"]["value"], "1300")
+        self.assertIn("$1300", row["prediction"].replace(",", ""))
+        self.assertEqual(client.complete.call_count, 1)
+        self.assertEqual(row["cited_evidence_ids"], ["test:s1:0", "test:s2:0"])
+
+    def test_verified_time_computes_or_falls_back_once_to_the_same_evidence(self):
+        item, archived = example()
+        item["question"] = archived["question"] = "How many days ago did I meet Emma?"
+        item["haystack_sessions"][1][0]["content"] = "I caught up with Emma over lunch today."
+        snapshot, _ = freeze_question(item, archived)
+        client = Mock()
+        operand = {"slot": 0, "source_id": "test:s2:0", "quote": "I caught up with Emma over lunch today",
+                   "event": "I caught up with Emma", "time": "today"}
+
+        def complete(messages, qid, phase, parse):
+            if phase == "extract_temporal_operands":
+                return parse(payload)
+            self.assertEqual(phase, "answer_fallback")
+            return parse(json.dumps({"answer": "23 days ago", "evidence_ids": ["test:s2:0"], "abstain": False}))
+
+        client.complete.side_effect = complete
+        for payload, path, status, calls in (
+            (json.dumps({"operands": [operand]}), "verified", "complete", 1),
+            ("invalid JSON", "evidence_fallback", "invalid_extraction", 2),
+        ):
+            client.reset_mock()
+            with (
+                self.subTest(path=path), TemporaryDirectory() as scratch,
+                patch("evals.knowledge_update.runner.Client", return_value=client),
+                patch("evals.knowledge_update.runner.tokenizer_counter", return_value=lambda m: len(json_text(m))),
+                patch("evals.knowledge_update.runner.model_manifest", return_value={}),
+            ):
+                root = Path(scratch)
+                write_jsonl(root / "inputs.jsonl", [snapshot])
+                main(["run", "--inputs", str(root), "--output", str(root / "run"), "--arm", "raw",
+                      "--tokenizer", str(root)])
+                row, = read_jsonl(root / "run/predictions.jsonl")
+                self.assertEqual(client.complete.call_count, calls)
+                self.assertEqual(row["answer_mode"], "temporal_compute")
+                self.assertEqual(row["answer_path"], path)
+                self.assertEqual(row["verification_status"], status)
+                self.assertEqual(row["prediction"], "23 days ago")
+                fields = ("messages", "fallback_messages") if calls == 2 else ("messages",)
+                for field in fields:
+                    self.assertIn("I caught up with Emma over lunch today.", row[field][-1]["content"])
+
+    def test_fixed_policy_summary_requires_equal_evidence_and_controls(self):
+        from .protocol import FINAL_TURN_SOURCE
+
+        label = {"question_id": "sample", "question_type": "temporal-reasoning", "answer_session_ids": []}
+        baseline = {
+            "question_id": "sample", "candidate_source": FINAL_TURN_SOURCE, "arm": "raw",
+            "candidate_hash": "candidate", "query_hash": "query", "selection_plan_hash": "plan",
+            "evidence_context_sha256": "context", "answer_controls_hash": "controls",
+            "answer_policy": "grounded", "answer_protocol_hash": "baseline", "correct": 0,
+            "prediction": "1 day", "included_evidence_ids": [],
+        }
+        verified = dict(baseline, answer_policy="verified", answer_protocol_hash="new", correct=1,
+                        prediction="9 days", verification_status="complete", answer_path="verified")
+        combined = metrics([baseline, verified], [label])
+        contrast, = combined["paired"].values()
+        self.assertEqual(contrast["contrast"], "answer_policy")
+        self.assertEqual(contrast["right_only_correct"], 1)
+        self.assertEqual(combined["arms"][f"{FINAL_TURN_SOURCE}/raw/verified"]["fallback_rate"], 0)
+        with self.assertRaisesRegex(ValueError, "different rendered evidence"):
+            metrics([baseline, dict(verified, evidence_context_sha256="different")], [label])
+        with self.assertRaisesRegex(ValueError, "different answering"):
+            metrics([baseline, dict(verified, answer_controls_hash="different")], [label])
 
     def test_native_frozen_input_retains_only_verified_anchor_ids(self):
         item, archived = example()

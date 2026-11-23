@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -21,6 +22,7 @@ ARCHIVE = (WORKSPACE / "实验/results/RAW-RAG/longmemeval/qwen9b-20261116/final
            else Path("data/raw-rag-results.jsonl"))
 JUDGE = Path(__file__).with_name("unified_judge.py")
 JUDGE_SHA = "57f16ac0ba97d1041d00fd73de3d48265f1305eea6de353394fa00ed1441be3d"
+FINAL_TURN_SOURCE = "archived_final_original_turns"
 RAW_SOURCE = (
     "https://github.com/Litmeb/RAW-RAG/blob/"
     "95639191e9547219b426710e50fe1a36235e26fc/"
@@ -335,6 +337,9 @@ def metrics(rows, labels, *, cognitive_labels=None):
     seen = set()
     hashes = {}
     answer_protocols = set()
+    fixed_protocols = {}
+    fixed_controls = set()
+    fixed_contexts = {}
     judge_protocols = set()
     shared_extractions = {}
     queries, plans = {}, {}
@@ -352,14 +357,27 @@ def metrics(rows, labels, *, cognitive_labels=None):
         if row.get("correct") is not None and (type(row["correct"]) is not int or row["correct"] not in (0, 1)):
             raise ValueError("Judgements must be integer 0/1 or absent")
         source = row.get("candidate_source", "legacy")
-        if source not in {"legacy", "raw_archive", "native"}:
+        if source not in {"legacy", "raw_archive", "native", FINAL_TURN_SOURCE}:
             raise ValueError(f"Unknown candidate source: {source}")
         if source != "legacy" and any(not row.get(field) for field in (
             "candidate_hash", "query_hash", "selection_plan_hash", "answer_protocol_hash"
         )):
             raise ValueError("Source-aware comparison requires candidate, query, plan and answer protocol hashes")
         cell = row["arm"] if source == "legacy" else f"{source}/{row['arm']}"
-        key = source, row["arm"], row["question_id"]
+        if source == FINAL_TURN_SOURCE:
+            policy = row.get("answer_policy")
+            context = row.get("evidence_context_sha256")
+            controls = row.get("answer_controls_hash")
+            if row["arm"] != "raw" or policy not in {"legacy", "grounded", "verified"} or not context or not controls:
+                raise ValueError("Final-turn comparisons require the evidence and answer controls of a raw policy run")
+            if fixed_contexts.setdefault(row["question_id"], context) != context:
+                raise ValueError("Cannot compare policies with different rendered evidence for a question")
+            cell += f"/{policy}"
+            protocol = row["answer_protocol_hash"]
+            if fixed_protocols.setdefault(cell, protocol) != protocol:
+                raise ValueError("Cannot mix different answer protocols within one policy")
+            fixed_controls.add(controls)
+        key = cell, row["question_id"]
         if key in seen:
             raise ValueError(f"Duplicate result: {key}")
         seen.add(key)
@@ -370,14 +388,17 @@ def metrics(rows, labels, *, cognitive_labels=None):
             value = row.get(field)
             if value and seen_values.setdefault(row["question_id"], value) != value:
                 raise ValueError(f"Cannot compare different {field} values for the same question")
-        if row.get("answer_protocol_hash"):
+        if source != FINAL_TURN_SOURCE and row.get("answer_protocol_hash"):
             answer_protocols.add(row["answer_protocol_hash"])
         if row.get("judge_protocol_hash"):
             judge_protocols.add(row["judge_protocol_hash"])
         if row["arm"] in {"latest", "duetmem"} and row.get("claims_hash"):
             shared_extractions.setdefault(source, set()).add(row["claims_hash"])
         by_arm.setdefault(cell, []).append(row)
-    if len(answer_protocols) > 1 or len(judge_protocols) > 1 or any(len(values) > 1 for values in shared_extractions.values()):
+    if fixed_protocols and len(fixed_protocols) != len(by_arm):
+        raise ValueError("Final-turn policy comparisons use their own frozen evidence cohort")
+    if (len(answer_protocols) > 1 or len(fixed_controls) > 1 or len(judge_protocols) > 1
+            or any(len(values) > 1 for values in shared_extractions.values())):
         raise ValueError("Cannot compare arms with different answering, scoring, or extraction inputs")
     summary = {}
     for arm, group in by_arm.items():
@@ -421,6 +442,13 @@ def metrics(rows, labels, *, cognitive_labels=None):
             "all_answers_graded": bool(answered) and len(answered) == len(graded),
         }
         summary[arm]["by_question_type"] = {}
+        verified = [row for row in group if row.get("verification_status")]
+        if verified:
+            summary[arm]["verification_status_counts"] = dict(Counter(row["verification_status"] for row in verified))
+            summary[arm]["answer_path_counts"] = dict(Counter(row["answer_path"] for row in verified if "answer_path" in row))
+            summary[arm]["fallback_rate"] = mean([
+                row["answer_path"] == "evidence_fallback" for row in verified if "answer_path" in row
+            ])
         for category in sorted({labels[row["question_id"]]["question_type"] for row in group}):
             selected = [row for row in group if labels[row["question_id"]]["question_type"] == category]
             category_grades = [row["correct"] for row in selected if type(row.get("correct")) is int]
@@ -449,7 +477,9 @@ def metrics(rows, labels, *, cognitive_labels=None):
         b = {r["question_id"]: r for r in by_arm.get(right, ()) if type(r.get("correct")) is int}
         common = a.keys() & b.keys()
         paired[f"{left}_vs_{right}"] = {
-            "contrast": "representation" if left_source == right_source else "candidate_source",
+            "contrast": "answer_policy" if fixed_protocols else (
+                "representation" if left_source == right_source else "candidate_source"
+            ),
             "paired": len(common),
             "left_only_correct": sum(a[q]["correct"] == 1 and b[q]["correct"] == 0 for q in common),
             "right_only_correct": sum(a[q]["correct"] == 0 and b[q]["correct"] == 1 for q in common),

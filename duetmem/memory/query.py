@@ -14,6 +14,13 @@ from .models import require_timestamp
 
 _TIME_UNIT = r"(?:days?|weeks?|months?|years?|hours?)"
 _ORDER_WORD = r"(?:first|last|earliest|latest|earlier|later|most recent(?:ly)?)"
+_ORDERED_EVENT_REFERENCE = re.compile(
+    r"\s*(?:what|which)\s+(?:was|were|is|are)\s+"
+    r"(?:(?:the|my|our|your)\s+)?(?:first|last|earliest|latest)\s+"
+    r"([^,;:?!]+?)\s+(?:before|after)\s+"
+    r"((?:the|my|our|your|its|his|her|their)\s+[^,;:?!]+?)[?!.]*\s*$",
+    re.I,
+)
 _SMALL_NUMBERS = {word: number for number, word in enumerate(
     "zero one two three four five six seven eight nine ten eleven twelve".split()
 )} | {"a": 1, "an": 1}
@@ -41,7 +48,7 @@ class QueryPlan:
 
 
 def _event_order(question: str) -> bool:
-    return bool(re.search(
+    return bool(_ORDERED_EVENT_REFERENCE.match(question) or re.search(
         rf"\b(?:what (?:is|was) the order of|happened in (?:what|the) order|"
         rf"from (?:earliest|first) to (?:latest|last))\b"
         rf"|^\s*(?:what|which|who|where|when|did)\b.*\b{_ORDER_WORD}\b\s*[,?:!.]"
@@ -248,7 +255,15 @@ def _time(question: str, asked_at: datetime) -> tuple[datetime | None, tuple[dat
 
 def _anchors(question: str, intent: str) -> tuple[str, ...]:
     if intent == "temporal_order":
-        match = re.search(rf"\b{_ORDER_WORD}\b[^,:]*[:,]\s*(.+?)\s+or\s+(.+?)[?!.]*$", question, re.I)
+        reference = _ORDERED_EVENT_REFERENCE.match(question)
+        if reference:
+            # The query asks for an event and names a separate reference event.
+            # Only split when each side is a single, unambiguous search span.
+            if any(re.search(r"\b(?:and|or|before|after)\b", span, re.I) for span in reference.groups()):
+                return ()
+            match = reference
+        else:
+            match = re.search(rf"\b{_ORDER_WORD}\b[^,:]*[:,]\s*(.+?)\s+or\s+(.+?)[?!.]*$", question, re.I)
         if not match:
             match = re.search(rf"\b{_ORDER_WORD}\b\s+(.+?)\s+or\s+(.+?)[?!.]*$", question, re.I)
         if not match:

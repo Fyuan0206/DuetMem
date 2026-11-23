@@ -7,20 +7,20 @@ V0.2 also accepts explicit temporal/multi-session cohorts and native candidate
 snapshots for a 2×2 candidate-source × representation replay.
 This is a new replay control, not a reproduction of RAW-RAG's historical 89% score.
 
-Run commands from `ACL2027_认知记忆框架/prototype` with Python 3.11+ and the prototype
-installed. In a standalone clone, run from the repository root. `python -B` avoids
-generating bytecode in the source tree. Benchmark data, RAW archives and run
-artifacts are local inputs and are not bundled with the repository. Pass
-`freeze --dataset /path/to/longmemeval_s.json --archive /path/to/final-results.jsonl`
-when outside the original workspace. The archive-dependent test skips when these
-optional files are absent or inaccessible; all eight deterministic fixtures still run.
+Run commands from the repository root with Python 3.11+ and DuetMem installed.
+`python -B` avoids generating bytecode in the source tree. Supply the benchmark
+dataset and run archives as local files. The archive-dependent test skips when
+these optional inputs are absent or inaccessible. All eight deterministic
+fixtures run with only the installed code.
 
 ## Offline checks
 
 ```powershell
-python -B -m unittest evals.knowledge_update.test_protocol -v
+python -B -m unittest evals.knowledge_update.test_protocol evals.knowledge_update.test_audit evals.knowledge_update.test_fixed_replay -v
 python -B -m evals.knowledge_update.fixtures
-python -B -m evals.knowledge_update freeze --output evals/knowledge_update/runs/frozen
+$dataset = 'data/longmemeval_s.json'
+$archive = 'data/raw-rag-results.jsonl'
+python -B -m evals.knowledge_update freeze --dataset $dataset --archive $archive --output evals/knowledge_update/runs/frozen
 python -B -m evals.knowledge_update run --inputs evals/knowledge_update/runs/frozen --arm raw --prepare-only --byte-count --limit 3 --output evals/knowledge_update/runs/raw-smoke
 ```
 
@@ -86,15 +86,24 @@ the answer arms use the shared tokenizer to enforce their precise budget.
 
 ## Answer policy and independent review
 
-`run` defaults to `--answer-policy grounded`. It chooses an answering mode from
-the question and time. Personalization uses a separate prompt that asks for
+`run` defaults to `--answer-policy verified` for V0.2.2. Supported temporal
+questions bind event dates to original turns and compute the day difference or
+ordering in code. Supported arithmetic questions bind pre-numbered original
+spans to the requested items. The runner records verification and uses one
+fallback answer on the same evidence when a verified result is unavailable.
+
+`--answer-policy grounded` selects the V0.2.1 answering policy. It chooses an
+answering mode from the question and time. Personalization uses a separate prompt that asks for
 a recommendation, its personal basis, and any unverified conditions. Supported
 arithmetic questions use model-assisted operand extraction from the final prompt
 and a deterministic computation. The output records the arithmetic specification,
 validated operands, source IDs and gaps. A required operand missing from the
-prompt produces a partial or insufficient-evidence result. Other aggregate and
-temporal comparisons use a prompt that asks the model to account for each item,
-the requested scope and a possible gap.
+prompt produces a partial or insufficient-evidence result. Other aggregate
+questions account for each required item and any gaps. Temporal questions use
+the question date and each source turn's session date to resolve relative times,
+with a calendar hint when the planner infers a window. The model checks event
+order and intervals against the source turns. Direct lookups prioritize the
+requested detail and preserve relevant qualifiers.
 
 Use `--answer-policy legacy` to keep the generic answer prompt on the same
 candidate input. Compare policies in separate run and summary directories.
@@ -135,6 +144,53 @@ protocols and reports four one-factor paired contrasts. It omits diagonal contra
 that change both candidate source and representation. Historical 309/500 and 445/500
 scores must not be inserted into these newly controlled replay cells.
 
+## V0.2.2 fixed evidence replay
+
+Freeze the V0.2.1 archive's final evidence IDs against the original dataset. The
+tool preserves their recorded order, text, roles and session dates. It renders a
+new block of original turns with the archive's day-end visibility cutoff. The
+historical answer context also contained structured memory, which the archive
+trace does not contain. Its `archived_memory_sha256` is retained for provenance.
+The new block has its own `evidence_block_sha256`.
+
+```powershell
+$dataset = 'data/longmemeval_s.json'
+$v021Results = 'data/duetmem-v0.2.1-results.jsonl'
+$cognitiveLabels = 'data/longmemeval-cognitive.jsonl'
+python -B -m evals.knowledge_update.fixed_replay --dataset $dataset --archive $v021Results --answer-mode arithmetic --output runs/v021-arithmetic-fixed
+python -B -m evals.knowledge_update.fixed_replay --dataset $dataset --archive $v021Results --question-type temporal-reasoning --operation time_interval --cognitive-labels $cognitiveLabels --output runs/v021-interval-fixed
+```
+
+The first command selects the eight questions answered in `arithmetic` mode by
+V0.2.1. The second uses the offline cognitive classification to select the 62
+time-interval questions. Replace the example paths with the corresponding
+local files. The V0.2.1 results must include `recall_trace`. For an explicit cohort, pass `--question-ids cohort.json`
+with a JSON array of IDs. The tool writes source and file hashes to `manifest.json`.
+Runtime inputs are in `inputs.jsonl`. Reference answers and evidence annotations
+are in `labels.jsonl`, which the answering stage does not load.
+
+For each cohort, use the same fixed input directory in both policy arms. The
+example below prepares the eight arithmetic questions without model calls and
+uses a byte limit for the offline check.
+
+```powershell
+python -B -m evals.knowledge_update run --inputs runs/v021-arithmetic-fixed --arm raw --answer-policy grounded --prepare-only --byte-count --context-limit 200000 --output runs/v021-arithmetic-grounded
+python -B -m evals.knowledge_update run --inputs runs/v021-arithmetic-fixed --arm raw --answer-policy verified --prepare-only --byte-count --context-limit 200000 --output runs/v021-arithmetic-verified
+```
+
+The paired rows must have matching `evidence_context_sha256` and final evidence
+IDs. No retrieval, fact selection or trimming runs in this replay. If the fixed
+block cannot fit the base answer request, the run fails. An oversized structured
+request records that it used the fallback answer request. For live comparisons,
+use the same configured model, tokenizer and token limit in both arms. A comparison of these
+arms measures answer policy on the reconstructed context. The archived V0.2.1
+scores describe the original run on its own full context.
+
+Run `score` on each arm with the same `labels.jsonl`, then pass both result
+files to `summarize --results`. The summary checks frozen evidence and answering
+controls before pairing, and reports verification states, fallback rates and
+changes in correctness by policy.
+
 ## Candidate fidelity and label isolation
 
 `freeze` joins the dataset and RAW archive by ID and checks the question text,
@@ -170,7 +226,7 @@ $env:DUETMEM_EVAL_URL = 'http://127.0.0.1:8000/v1'
 $env:DUETMEM_EVAL_MODEL = 'your-loaded-qwen-model'
 # Optional: DUETMEM_EVAL_KEY, supplied by your environment.
 # Set DUETMEM_EVAL_DSN to a dedicated development database before extract.
-$tokenizer = 'E:/local-models/your-qwen-tokenizer'
+$tokenizer = 'models/your-qwen-tokenizer'
 python -B -m evals.knowledge_update extract --inputs evals/knowledge_update/runs/frozen --tokenizer $tokenizer --output evals/knowledge_update/runs/extracted
 python -B -m evals.knowledge_update run --inputs evals/knowledge_update/runs/frozen --arm raw --tokenizer $tokenizer --output evals/knowledge_update/runs/raw
 python -B -m evals.knowledge_update run --inputs evals/knowledge_update/runs/frozen --claims evals/knowledge_update/runs/extracted/claims.jsonl --arm latest --tokenizer $tokenizer --output evals/knowledge_update/runs/latest
