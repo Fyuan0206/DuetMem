@@ -1,16 +1,35 @@
 # DuetMem
 
+**Explicit and implicit memory for long-running conversational agents**
+
 [![Tests](https://github.com/Fyuan0206/DuetMem/actions/workflows/tests.yml/badge.svg)](https://github.com/Fyuan0206/DuetMem/actions/workflows/tests.yml)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB)](pyproject.toml)
-[![MIT](https://img.shields.io/badge/license-MIT-25724A)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)](pyproject.toml)
+[![MIT](https://img.shields.io/badge/License-MIT-25724A)](LICENSE)
 
-DuetMem gives an agent two ways to use its history. **Explicit memory** tracks events and changing facts with links to the original turns. **Implicit memory** stores procedures, their prerequisites and feedback from prior use. At recall time, DuetMem selects the versions and procedures that apply to the request and fits them together with their sources into a token budget.
+[中文说明](README_zh.md) · [Quick start](#quick-start) · [Benchmarks](docs/benchmarks.md) · [Results](#results)
 
-[中文快速开始](docs/quickstart-zh.md) · [Architecture / 架构](docs/architecture.md) · [Benchmarks](docs/benchmarks.md) · [Example](examples/recall.py)
+DuetMem helps agents decide which past facts and actions still apply. It keeps **explicit memory** of events and changing facts alongside **implicit memory** of procedures and their outcomes. Both branches point back to the original conversations, tool results and feedback.
 
-## Try it locally
+<p align="center">
+  <img src="assets/duetmem-overview.png" width="100%" alt="DuetMem forms explicit and implicit memories from shared evidence. At query time it retrieves events, selects fact versions, checks policies and packs supporting turns into working memory.">
+</p>
 
-With Python 3.11 or newer, run these commands in a virtual environment.
+## Why DuetMem?
+
+Suppose a user edits personal videos in Premiere Pro and starts using DaVinci Resolve at work. A recommendation that helped on a personal project may be wrong for a work request. DuetMem keeps the scope of each preference and can check the editor a procedure requires before recommending it again.
+
+| Stage | What DuetMem does |
+| --- | --- |
+| Record evidence | Save each turn before extraction. Distinguish when an event happened from when the agent learned about it. |
+| Update memory | Track changes in facts over time and across contexts. Link a procedure to its prerequisites and observed outcomes. |
+| Recall for a task | Retrieve events and raw turns, select applicable fact versions and check procedures when the caller supplies a goal. Pack the selected records with their sources into a token budget. |
+| Check an answer | The benchmark runner verifies supported calculations against evidence. For eligible questions it can request one more lookup and check a proposed revision before accepting it. |
+
+[Memory API](duetmem/memory/core.py) · [Version selection](duetmem/memory/select.py) · [Policy feedback](duetmem/memory/procedure.py) · [Answer verification](tools/cohort.py)
+
+## Installation
+
+Use Python 3.11 or newer in a virtual environment. The first example runs without a database, model weights or API key.
 
 ```bash
 git clone https://github.com/Fyuan0206/DuetMem.git
@@ -19,61 +38,116 @@ python -m pip install -e ".[test]"
 python -m examples.recall
 ```
 
-The [example](examples/recall.py) runs offline. It uses two conversation turns about a runner's personal best. Both questions see the same evidence, but ask for different versions.
+## Quick start
 
-| Question | Selected value | Supporting turn |
-| --- | --- | --- |
-| What is my 5K best? | 25:50 | `r2` |
-| What was my previous 5K best? | 27:12 | `r1` |
-
-### Recall from supplied evidence
+A runner improves their personal best. Ask for the current and previous times using the same two turns and the same two accepted facts.
 
 ```python
 from datetime import UTC, datetime
-from duetmem import DuetMem, Evidence, FactWrite, render
+from duetmem import DuetMem, Evidence, FactWrite
 
-when = datetime(2026, 5, 10, tzinfo=UTC)
-turn = Evidence("r2", "run2", "0", "user", "My 5K best is now 25:50.", when)
-fact = FactWrite("user", "5K best", "25:50", when, ("r2",), kind="state")
+may_1 = datetime(2026, 5, 1, tzinfo=UTC)
+may_10 = datetime(2026, 5, 10, tzinfo=UTC)
+turns = [
+    Evidence("r1", "run1", "0", "user", "My 5K best is 27:12.", may_1),
+    Evidence("r2", "run2", "0", "user", "My 5K best is now 25:50.", may_10),
+]
+facts = [
+    FactWrite("user", "5K best", "27:12", may_1, ("r1",), kind="state"),
+    FactWrite("user", "5K best", "25:50", may_10, ("r2",), kind="state"),
+]
 
 memory = DuetMem(None)
-result = memory.recall_from_candidates(
-    "runner", "What is my 5K best?", [turn], [fact], as_of=when, token_budget=300,
-)
-print(render(result))
+for question in ("What is my 5K best?", "What was my previous 5K best?"):
+    result = memory.recall_from_candidates("runner", question, turns, facts, as_of=may_10)
+    fact = result.facts[0]
+    print(question, fact.value, fact.evidence_ids[0])
 ```
 
-`recall_from_candidates` accepts ranked turns and supported facts from the caller. It returns evidence for the answering model. Set `knowledge_cutoff` to restrict which turns were known and `as_of` to select the effective time of a fact.
-
-### Persist conversations
-
-For persistent memory, point `DUETMEM_DSN` at a dedicated PostgreSQL database with pgvector available. The demo initializes the [schema](duetmem/store/schema.sql) and writes a new bank. A database role that can create the `vector` extension is required for the first run unless it is already installed. See [.env.example](.env.example) for shell variables. They are read from the environment.
-
-```bash
-python -m duetmem.demo
+```text
+What is my 5K best? 25:50 r2
+What was my previous 5K best? 27:12 r1
 ```
 
-| Operation | Purpose |
+The returned `Recall` object contains the selected records and evidence. The [runnable example](examples/recall.py) also prints the context an answering model would receive. Use `knowledge_cutoff` to restrict what was known and `as_of` to select the effective time of a fact.
+
+### Persistent memory and feedback
+
+Set `DUETMEM_DSN` to a dedicated PostgreSQL database with pgvector available and run `python -m duetmem.demo`. The [demo](duetmem/demo.py) creates a fresh bank, records the two editing preferences and checks which tutorial policy applies. It then records two failed uses so you can see the policy become suspended.
+
+Use `ingest` for model-assisted extraction or `retain` for records you already have. Call `recall` with `asked_at` or `as_of` and supply a `goal` to request procedures. Your application executes the action and reports its outcome through `record_outcome`.
+
+## Configuration
+
+Export variables in your shell. [.env.example](.env.example) documents the names. DuetMem does not load a file automatically.
+
+| Task | Settings |
 | --- | --- |
-| `retain` / `observe` | Store evidence, explicit records and observations about changing facts. |
-| `ingest` | Write original turns, then use a supplied model to extract events, observations and optionally procedures. |
-| `recall` | Search a bank and assemble evidence for a question or goal. |
-| `record_outcome` | Associate feedback with a policy in a particular environment. |
+| Database demo | `DUETMEM_DSN`. The database role must be able to initialize the [schema](duetmem/store/schema.sql). |
+| Optional extraction in the demo | `DUETMEM_LLM_URL`, `DUETMEM_LLM_MODEL` and optional `DUETMEM_LLM_KEY` for an OpenAI-compatible chat endpoint. |
+| Benchmark runs | `DUETMEM_EVAL_DSN`, `DUETMEM_EVAL_URL`, `DUETMEM_EVAL_MODEL` and optional `DUETMEM_EVAL_KEY`. The vLLM server must support `/tokenize` and structured chat completions. |
+| Database tests | `DUETMEM_TEST_DSN` for a dedicated test database. Tests create and remove temporary schemas. |
 
-Use [providers](duetmem/providers.py) for an OpenAI-compatible chat endpoint, optional 384-dimensional embeddings and cross-encoder reranking. Configure only trusted endpoints. Extraction and answering send conversation content to the configured model.
+The default CPU retriever uses `BAAI/bge-small-en-v1.5` with 384-dimensional embeddings and `cross-encoder/ms-marco-MiniLM-L-6-v2` for reranking. Use the same embedding model to build and query a bank.
 
-## Evaluate V0.2.6
+## Reproducing the experiments
 
-The [benchmark guide](docs/benchmarks.md) covers LongMemEval-Oracle and LoCoMo, including dataset validation, building banks, read-only answering, scoring and fixed-context replay. These commands run from the source checkout. The wheel contains the core `duetmem` library, its SQL schema and the database demo.
+Obtain [LongMemEval-Oracle](https://github.com/xiaowu0162/LongMemEval) and [LoCoMo](https://github.com/snap-research/locomo) separately. From the source checkout, install the optional retrieval dependencies and check dataset coverage offline.
 
 ```bash
-python -m tools.benchmark --help
+python -m pip install -e ".[local]"
+python -m tools.benchmark validate longmemeval --data data/longmemeval_oracle.json
+python -m tools.benchmark validate locomo --data data/locomo10.json
+```
+
+Once the database and model service are ready, try a single LoCoMo question. The build reads its conversation. The answer stage opens the completed bank read-only.
+
+```bash
+python -m tools.benchmark build locomo --data data/locomo10.json --limit 1 --output runs/locomo-banks
+python -m tools.benchmark answer locomo --data data/locomo10.json --limit 1 --banks runs/locomo-banks --output runs/locomo-answers
+```
+
+For a full run, remove both limits and use new output directories. The [benchmark guide](docs/benchmarks.md) covers both datasets, file checksums, resuming interrupted runs, replaying fixed evidence and interpreting `summary.json`.
+
+## Results
+
+Historical V0.2.6 results on 500 LongMemEval-Oracle questions and 1,540 LoCoMo questions across ten conversations (categories 1–4). Bold marks the highest value in each column among these four configurations.
+
+| Answering model | Oracle accuracy (%) | LoCoMo word F1 × 100 | LoCoMo BLEU-1 × 100 |
+| --- | ---: | ---: | ---: |
+| Qwen3.5-0.8B | 32.00 | 26.04 | 21.19 |
+| Qwen3.5-4B | 69.60 | 32.23 | 25.87 |
+| Qwen3.5-9B-FP8 | 71.80 | **43.18** | **37.39** |
+| Qwen3.5-27B | **82.40** | 41.86 | 35.34 |
+
+- **Oracle** supplies the answer-relevant sessions and was used for development. The answering model also judged its answers using [unified-v1](evals/knowledge_update/unified_judge.py). The table includes two rounds of post-hoc review. At 9B, 361/500 raw grades became 359/500 after review. The CLI reports raw grades.
+- **LoCoMo** uses mean word-level F1 and unsmoothed BLEU-1 over individual answers. The [scoring code](tools/run_locomo.py) runs locally.
+- **Memory banks** were built with 9B-FP8 for the first three rows and rebuilt with 27B for the last row. Model revisions and fresh builds can change the numbers. The QA runs did not supply an action goal, so these scores do not measure policy execution.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| [duetmem/](duetmem/) | Memory API, storage, model providers and database demo |
+| [examples/](examples/) | Offline recall example |
+| [tools/](tools/) | Benchmark CLI, model client, answer routing and replay |
+| [evals/knowledge_update/](evals/knowledge_update/) | Evaluation protocol, scoring and controlled comparisons |
+| [tests/](tests/) | Synthetic regression and PostgreSQL integration tests |
+| [docs/](docs/) | Architecture, evaluation settings and historical notes |
+
+## Testing and contributing
+
+```bash
 python -m pytest -q
 python -m evals.knowledge_update.fixtures
 ```
 
-The default suite runs without model downloads. Set `DUETMEM_TEST_DSN` for PostgreSQL integration tests in temporary schemas. One optional replay test uses an external archive. The [CI workflow](.github/workflows/tests.yml) exercises the database path with synthetic data and a simulated model on Python 3.11 and 3.12.
+Run these checks before opening a pull request. Include a small synthetic case for behavior changes. For a benchmark result, record the code revision, data checksum, model settings, bank provenance and grading protocol.
+
+## Data and privacy
+
+Memory banks and prediction files can contain complete conversations. Use a separate bank per user, enforce access in your application and send content only to trusted endpoints. Keep credentials, datasets, model caches and experiment outputs out of commits and issue reports.
 
 ## License
 
-[MIT](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md). Datasets, model weights, experiment archives and credentials are excluded.
+[MIT License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
