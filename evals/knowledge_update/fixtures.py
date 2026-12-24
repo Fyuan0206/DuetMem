@@ -10,7 +10,9 @@ from .protocol import write_json
 
 
 def cases():
-    day = lambda n: datetime(2023, 5, n, tzinfo=timezone.utc)
+    def day(n):
+        return datetime(2023, 5, n, tzinfo=timezone.utc)
+
     evidence = (
         Evidence("old", "run-1", "0", "user", "My achieved 5K best is 27:12.", day(1)),
         Evidence("new", "run-2", "0", "user", "My achieved 5K best is now 25:50.", day(10)),

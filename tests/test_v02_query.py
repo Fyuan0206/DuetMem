@@ -2,7 +2,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 from duetmem.memory.models import FactVersion
-from duetmem.memory.query import plan_query
+from duetmem.memory.query import is_episodic_query, is_past_artifact_query, plan_query
 from duetmem.memory.select import select_knowledge
 
 
@@ -13,6 +13,49 @@ NEW = datetime(2023, 5, 27, tzinfo=UTC)
 
 
 class QueryPlanTests(unittest.TestCase):
+    def test_episodic_queries_require_a_personal_event_or_prior_artifact(self):
+        for question, artifact in (
+            ("Which workshop did I attend last Thursday?", False),
+            ("How many times did I visit the library last month?", False),
+            ("How many days passed between my weekend trip and my graduation ceremony?", False),
+            ("Which did I buy first, the rice cooker or the coffee maker?", False),
+            ("What was the first problem before my weekend trip?", False),
+            ("Can you repeat the options from our prior conversation?", True),
+            ("What book did you recommend for my upcoming trip?", True),
+            ("What was the last entry on the list you generated for me?", True),
+            ("我上周参加了哪场研讨会？", False),
+            ("你上次推荐的电影是哪一部？", True),
+        ):
+            with self.subTest(question=question):
+                self.assertTrue(is_episodic_query(question, plan=plan_query(question, asked_at=ASKED)))
+                self.assertEqual(is_past_artifact_query(question), artifact)
+
+    def test_episodic_gate_excludes_semantic_history_and_procedure_requests(self):
+        for question in (
+            "Where does Rachel, whom I met last year, currently work?",
+            "Where did Mira move after her recent relocation for work?",
+            "How old was I when my cousin Leo was born?",
+            "What was my previous personal best for the lakeside swim?",
+            "How many pages have I read so far?",
+            "What day of the week did I meet with my previous tutor?",
+            "How many hours have I spent on my painting?",
+            "Where did I complete my degree in marine ecology?",
+            "What should I buy now, after the router you recommended?",
+            "What is the current price of the camera you recommended?",
+            "Which of the laptops you recommended would work best for my new job?",
+            "How much does the router you recommended cost?",
+            "What steps did you recommend to fix the cabinet?",
+            "Which sealant did you recommend for the vase?",
+            "Which war happened first, World War I or the Korean War?",
+            "Which workshop will I attend in December?",
+            "How many bicycles do I currently own?",
+            "我现在有几辆自行车？",
+            "你上次推荐的操作步骤是什么？",
+        ):
+            with self.subTest(question=question):
+                self.assertFalse(is_episodic_query(question, plan=plan_query(question, asked_at=ASKED)))
+                self.assertFalse(is_past_artifact_query(question))
+
     def test_conversation_references_are_not_prior_values(self):
         for question in (
             "What book did you previously recommend?",
@@ -27,7 +70,7 @@ class QueryPlanTests(unittest.TestCase):
 
     def test_previous_company_does_not_override_current_employer(self):
         plan = plan_query(
-            "What company is Rachel, an old colleague from my previous company, currently working at?",
+            "Which company is Rachel, my mentor at my previous company, currently working for?",
             asked_at=ASKED,
         )
         self.assertEqual(plan.intent, "current")
@@ -37,21 +80,43 @@ class QueryPlanTests(unittest.TestCase):
         self.assertEqual(plan_query("How often did I play previously? How often do I play now?", asked_at=ASKED).intent, "compare")
         self.assertEqual(plan_query("How much faster was my run compared to my previous year's time?", asked_at=ASKED).intent, "compare")
 
-    def test_explicit_current_quantity_is_a_state_not_an_event_count(self):
-        self.assertEqual(plan_query("How many bikes do I currently own?", asked_at=ASKED).intent, "current")
+    def test_quantity_snapshots_take_precedence_over_generic_counting(self):
+        # Inventory counts are counted by the calculation path, so they are not
+        # left on the plain recall prompt just because they mention the present.
+        self.assertEqual(plan_query("How many guitars do I currently own?", asked_at=ASKED).intent, "current")
         self.assertEqual(plan_query("How many followers do I have now?", asked_at=ASKED).intent, "current")
         self.assertEqual(plan_query("How many coins do I have in my collection?", asked_at=ASKED).intent, "current")
+        self.assertEqual(plan_query("How many pages have I read so far?", asked_at=ASKED).intent, "current")
+        self.assertEqual(plan_query("How many coins did I own as of 2023-05-25?", asked_at=ASKED).intent,
+                         "historical")
+        self.assertEqual(plan_query("How many fish are currently in both aquariums?", asked_at=ASKED).intent,
+                         "aggregate")
         self.assertEqual(plan_query("How many items do I need to pick up or return?", asked_at=ASKED).intent, "aggregate")
         self.assertEqual(plan_query("Did I increase the limit on the number of cups of coffee?", asked_at=ASKED).intent, "current")
         self.assertEqual(plan_query("How many engineers did I lead when I just started? How many do I lead now?", asked_at=ASKED).intent, "compare")
 
+    def test_amount_duration_and_clock_questions_use_their_computation_paths(self):
+        for question, intent in (
+            ("How much have I spent on presents for my aunt?", "aggregate"),
+            ("What is the approximate increase in newsletter subscribers I gained in three weeks?", "quantity_compare"),
+            ("What is the average age of my nephews, my nieces, and me?", "aggregate"),
+            ("How long have I been working at my current studio?", "temporal_relation"),
+            ("How long had I been a member of 'Westside Chess' when I attended the tournament?", "temporal_relation"),
+            ("How long did it take me to finish 'The Nightingale' and 'Sapiens' combined?", "aggregate"),
+            ("What time did I reach the station on Friday?", "historical"),
+        ):
+            with self.subTest(question=question):
+                self.assertEqual(plan_query(question, asked_at=ASKED).intent, intent)
+        # A static property asked with "how long is" is not an event interval.
+        self.assertEqual(plan_query("How long is my commute?", asked_at=ASKED).intent, "current")
+
     def test_two_event_anchors_are_verbatim_and_not_previous_values(self):
-        question = "How many days passed between the day I repotted the previous spider plant and the day I gave my neighbor cuttings?"
+        question = "How many days passed between the day I boxed the previous exhibit and the day I shipped the frames?"
         plan = plan_query(question, asked_at=ASKED)
         self.assertEqual(plan.intent, "temporal_relation")
         self.assertEqual(plan.subqueries, (
-            "the day I repotted the previous spider plant",
-            "the day I gave my neighbor cuttings",
+            "the day I boxed the previous exhibit",
+            "the day I shipped the frames",
         ))
         for subquery in plan.subqueries:
             self.assertIn(subquery, question)
@@ -101,7 +166,7 @@ class QueryPlanTests(unittest.TestCase):
             ("What percentage of my appointments did I attend?", "quantity_compare"),
             ("How much total money have I spent on bike repairs since the start of the year?", "aggregate"),
             ("What is the combined cost of the parts?", "aggregate"),
-            ("How many bikes do I own?", "current"),
+            ("How many guitars do I own?", "current"),
         ):
             with self.subTest(question=question):
                 self.assertEqual(plan_query(question, asked_at=ASKED).intent, intent)
@@ -110,8 +175,8 @@ class QueryPlanTests(unittest.TestCase):
 
     def test_combined_explicit_operands_use_separate_verbatim_anchors(self):
         for question, expected in (
-            ("What is the total amount I spent on the designer handbag and high-end skincare products?",
-             ("the designer handbag", "high-end skincare products")),
+            ("What is the total amount I spent on the leather satchel and high-end drawing products?",
+             ("the leather satchel", "high-end drawing products")),
             ("What is the combined cost of the tickets and the hotel?", ("the tickets", "the hotel")),
             ("How much did I spend in total on food and lodging?", ("food", "lodging")),
         ):
@@ -120,8 +185,8 @@ class QueryPlanTests(unittest.TestCase):
                 self.assertEqual(plan.intent, "aggregate")
                 self.assertEqual(plan.subqueries, expected)
         for question in (
-            "How many fish are there in total in both of my aquariums?",
-            "How many projects have I been working on simultaneously, excluding my thesis?",
+            "How many fish are swimming across both of my aquariums in total?",
+            "How many projects do I manage concurrently, other than my thesis?",
             "What is the total amount I spent on food and lodging and flights?",
             "What is the total amount I spent on food and lodging or tickets?",
             "What is the sum of these and those?",
@@ -133,18 +198,18 @@ class QueryPlanTests(unittest.TestCase):
 
     def test_savings_anchors_put_the_proposed_option_before_the_baseline(self):
         plan = plan_query(
-            "How much will I save by taking the bus from the airport to my hotel instead of a taxi?",
+            "How much could I save by using the bus from the pier to the station rather than a taxi?",
             asked_at=ASKED,
         )
         self.assertEqual(plan.intent, "quantity_compare")
-        self.assertEqual(plan.subqueries, ("the bus from the airport to my hotel", "a taxi"))
+        self.assertEqual(plan.subqueries, ("the bus from the pier to the station", "a taxi"))
 
     def test_recommendation_request_differs_from_recall(self):
         for question, intent in (
             ("Can you suggest accessories for my camera?", "personalize"),
             ("My kitchen is messy again. Any tips?", "personalize"),
             ("What should I serve with my homegrown herbs?", "personalize"),
-            ("I've been sneezing quite a bit lately. Do you think it might be my living room?", "personalize"),
+            ("My seedlings have been wilting lately. Do you think it could be the heat on my windowsill?", "personalize"),
             ("What camera did you previously suggest for me?", "recall"),
             ("Can you repeat the tips you recommended for me last month?", "historical"),
             ("Can you recommend a camera?", "current"),
@@ -167,6 +232,14 @@ class QueryPlanTests(unittest.TestCase):
         rolling = plan_query("How many workshops did I attend in the past three months?", asked_at=ASKED)
         self.assertEqual(rolling.intent, "aggregate")
         self.assertEqual(rolling.time_range, (datetime(2023, 12, 20, 12, tzinfo=UTC), ASKED))
+        this_year = plan_query("How many recitals did I attend this year?", asked_at=ASKED)
+        self.assertEqual(this_year.intent, "aggregate")
+        self.assertEqual(this_year.time_range, (datetime(2024, 1, 1, tzinfo=UTC), ASKED))
+        past_month = plan_query("How many outdoor concerts did I see in the past month?", asked_at=ASKED)
+        self.assertEqual(past_month.intent, "aggregate")
+        self.assertEqual(past_month.time_range, (
+            datetime(2024, 2, 1, tzinfo=UTC), datetime(2024, 3, 1, tzinfo=UTC) - timedelta(microseconds=1),
+        ))
         month = plan_query("Which workshops did I attend in December?", asked_at=ASKED)
         self.assertEqual(month.intent, "historical")
         self.assertEqual(month.time_range, (
@@ -193,7 +266,7 @@ class QueryPlanTests(unittest.TestCase):
         ))
 
     def test_numbered_rolling_period_preserves_the_question_time(self):
-        plan = plan_query("How many films did I watch in the last 3 months?", asked_at=ASKED)
+        plan = plan_query("How many lectures did I attend in the last 3 months?", asked_at=ASKED)
         self.assertEqual(plan.time_range, (datetime(2023, 12, 20, 12, tzinfo=UTC), ASKED))
         clamped = plan_query("How many trips in the past 1 month?", asked_at=datetime(2024, 3, 31, 12, tzinfo=UTC))
         self.assertEqual(clamped.time_range[0], datetime(2024, 2, 29, 12, tzinfo=UTC))
@@ -240,6 +313,34 @@ class QueryPlanTests(unittest.TestCase):
             with self.subTest(question=question):
                 self.assertIsNone(plan_query(question, asked_at=ASKED).target_at)
 
+    def test_structured_temporal_lookup_preserves_existing_calendar_bounds(self):
+        date_question = "When did I submit my proposal for the winter exhibit?"
+        self.assertEqual(plan_query(date_question, asked_at=ASKED).intent, "current")
+        date_plan = plan_query(date_question, asked_at=ASKED, structured=True)
+        self.assertEqual(date_plan.intent, "time_lookup")
+        self.assertIsNone(date_plan.target_at)
+
+        event_question = "Which novel did I finish a week ago?"
+        historical = plan_query(event_question, asked_at=ASKED)
+        event_plan = plan_query(event_question, asked_at=ASKED, structured=True)
+        self.assertEqual(event_plan.intent, "time_lookup")
+        self.assertEqual(event_plan.time_range, historical.time_range)
+        self.assertEqual(event_plan.target_at, historical.target_at)
+
+        state = plan_query("What was my status yesterday?", asked_at=ASKED, structured=True)
+        self.assertEqual(state.intent, "historical")
+        self.assertEqual(state.target_at.date(), (ASKED - timedelta(days=1)).date())
+
+    def test_structured_combined_duration_preserves_two_titles(self):
+        question = "How long did I take to finish 'The Last Ferry to Northport' and 'Brass Lanterns' combined?"
+        self.assertEqual(plan_query(question, asked_at=ASKED).intent, "aggregate")
+        plan = plan_query(question, asked_at=ASKED, structured=True)
+        self.assertEqual(plan.intent, "aggregate")
+        self.assertEqual(plan.subqueries, ("The Last Ferry to Northport", "Brass Lanterns"))
+
+        ambiguous = "How long did I take to finish 'Book A' and 'Book B' and 'Book C' combined?"
+        self.assertFalse(plan_query(ambiguous, asked_at=ASKED, structured=True).subqueries)
+
 
 class SelectionV02Tests(unittest.TestCase):
     def select(self, facts, question, **options):
@@ -258,7 +359,7 @@ class SelectionV02Tests(unittest.TestCase):
 
     def test_previous_company_question_keeps_current_employer(self):
         fact = FactVersion("Rachel", "employer", "CurrentCo", OLD, ("rachel-source",))
-        result = self.select([fact], "What company is Rachel, an old colleague from my previous company, currently working at?")
+        result = self.select([fact], "Which company is Rachel, my mentor at my previous company, currently working for?")
         self.assertEqual(result.pairs, ((fact, None),))
         self.assertFalse(result.unsupported)
 

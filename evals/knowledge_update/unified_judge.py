@@ -15,14 +15,14 @@ PROTOCOL_VERSION = "unified-v1"
 SOURCE_PROVENANCE = {
     "checked_at_shanghai": "2026-11-04T11:57:01.143553+08:00",
     "longmemeval": {
-        "path": "/home/user/CFY/Agent Memory/LightMem/experiments/longmemeval/run_lightmem_qwen.py",
+        "path": "LightMem/experiments/longmemeval/run_lightmem_qwen.py",
         "sha256": "cf0bccaedc999ecf4cab7eaff53a1a1ae41e15fbba2779ea901ccfe33d2839a4",
         "symbol": "get_anscheck_prompt",
         "lines": "33-52",
         "legacy_parser": "true_or_false, lines 54-73; invalid text previously fell back to zero",
     },
     "locomo": {
-        "path": "/home/user/CFY/Agent Memory/LightMem/experiments/locomo/llm_judge.py",
+        "path": "LightMem/experiments/locomo/llm_judge.py",
         "sha256": "5b046d20b4f71b6ab0ce3776a5a789870f37f8cf1800c344ba936b2a0c41542c",
         "symbol": "ACCURACY_PROMPT",
         "lines": "22-46",

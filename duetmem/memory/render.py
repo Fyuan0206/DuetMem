@@ -111,6 +111,11 @@ def _render_bundles(recall: Recall) -> str:
         records = getattr(recall, name)
         if records:
             parts.append("\n".join([f"{heading}:", *(f"- {line(item)}" for item in records)]))
+    if any(group.source_ids for group in recall.evidence_groups):
+        parts.append("Candidate sources by requested event or object:\n" + "\n".join(
+            f"- {group.anchor}: {', '.join(group.source_ids) or 'no retained candidate'}"
+            for group in recall.evidence_groups
+        ))
     raw_ids = {item.id for item in recall.raw_evidence}
     lines = sources(tuple(item for item in recall.evidence if item.id not in raw_ids))
     if lines:

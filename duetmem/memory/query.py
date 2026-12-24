@@ -35,6 +35,82 @@ _PERIOD_REFERENCE = (
     rf"\b(?:last|past)\s+(?:(?:{_PERIOD_COUNT}|few)\s+)?(?:days?|weeks?|months?|years?)\b"
     rf"|{_AGO}|{_LAST_WEEKDAY}|{_SINCE_START}|上周|上个月|去年"
 )
+_WHEN_LOOKUP = re.compile(
+    r"^\s*(?:when|(?:on\s+)?what\s+(?:date|day|time))\s+(?:did|was|were|have|has)\b",
+    re.I,
+)
+_PAST_ACTION = re.compile(
+    r"\b(?:did\s+(?:I|we|you)\s+(?:finish|read|see|watch|submit|clean|visit|attend|"
+    r"receive|buy|meet|go|mention|start|take|do)|received|submitted|finished|started|"
+    r"bought|visited|attended|mentioned|happened|occurred)\b",
+    re.I,
+)
+_QUOTED_TITLE = r"""(?:'[^'\n]+'|"[^"\n]+"|‘[^’\n]+’|“[^”\n]+”)"""
+_COMBINED_DURATION = re.compile(
+    rf"""^\s*how (?:long|many {_TIME_UNIT})\b[^?!'"‘’“”]*?"""
+    rf"({_QUOTED_TITLE})\s+and\s+({_QUOTED_TITLE})\s+combined[?!.]*\s*$",
+    re.I,
+)
+_PAST_ARTIFACT = re.compile(
+    r"\b(?:did you (?:previously |last )?(?:recommend|suggest|write|create|generate|list|rank|pick)"
+    r"|you (?:previously |last )?(?:recommended|suggested|wrote|created|generated|listed|ranked|picked)"
+    r"|we (?:talked about|discussed) last time)\b"
+    r"|\b(?:repeat|retrieve|show me again)\b[^?!]*\b(?:previous|prior|earlier|last) "
+    r"(?:chat|conversation|discussion|session|message)\b"
+    r"|\b(?:previous|prior|earlier|last) (?:chat|conversation|discussion|message)\b"
+    r"[^.?!]{0,100}\b(?:list|sheet|schedule|table|song|poem|story|draft)\b"
+    r"|(?:你|您)(?:上次|之前|先前)(?:推荐|生成|编写|写|列出)的",
+    re.I,
+)
+_INSTRUCTION_FOCUS = re.compile(
+    r"\b(?:how (?:can|do|should) (?:I|we)|(?:what|which) (?:(?:are|were|is|was) )?(?:the )?"
+    r"(?:steps|instructions|methods?|techniques?|recipe|materials?|settings?|tools?|adhesive|sealant))\b"
+    r"|(?:操作步骤|操作方法|配置方法|怎么做)",
+    re.I,
+)
+_NON_EPISODIC_FOCUS = re.compile(
+    r"^\s*(?:how (?:often|old|can|should|do)\b|what (?:should|would) (?:I|we)\b"
+    r"|how much (?:does|do|will)\b|what (?:is|are) (?:the |its |my |their )?(?:current|latest)\b"
+    r"|where (?:is|are)\b[^.?!]*\b(?:now|currently)\b"
+    r"|(?:what|which)\b[^.?!]*\b(?:should (?:I|we)|would (?:work|serve|be))\b"
+    r"|how long (?:have|had|has)\b|what day of the week\b"
+    r"|how many (?:hours?|days?|weeks?|months?)\s+have (?:I|we) spent on (?:my|our)\b"
+    r"|where did (?:I|we) (?:attend|complete|go|study)\b[^?!]*\b(?:degree|study abroad|program|school)\b)",
+    re.I,
+)
+_NON_EPISODIC_CUE = re.compile(
+    r"\b(?:currently|typically|usually|regularly|in a typical|upcoming|planned to|intend to|"
+    r"plan to|will (?:I|we|you)|prefer|preference|personal best|pre-approved|so far|to date)\b"
+    r"|(?:目前|现在|平时|通常|计划|打算|偏好|最喜欢)",
+    re.I,
+)
+_EPISODIC_ACTION = (
+    r"(?:attend(?:ed)?|visit(?:ed)?|meet|met|travel(?:led|ed)?|go|went|fly|flew|"
+    r"watch(?:ed)?|read|finish(?:ed)?|complet(?:e|ed)|submit(?:ted)?|volunteer(?:ed)?|"
+    r"repair(?:ed)?|fix(?:ed)?|replac(?:e|ed)|participat(?:e|ed)|celebrat(?:e|ed)|"
+    r"book(?:ed)?|buy|bought|purchas(?:e|ed)|order(?:ed)?|receiv(?:e|ed)|set up|reach(?:ed)?|"
+    r"spend|spent|pay|paid|earn(?:ed)?|redeem(?:ed)?|sell|sold|"
+    r"view(?:ed)?|tr(?:y|ied)|plant(?:ed)?|cancel(?:led|ed)?|learn(?:ed|t)?|"
+    r"(?:acquire|recover|invest|start|take)\w*|took)"
+)
+_EPISODIC_ACTION_REQUEST = re.compile(
+    rf"^\s*(?:(?:what|which|who|where|when|how (?:many|much|long))\b[^.?!]*?)?"
+    rf"\b(?:did|have|had)\s+(?:I|we)\s+{_EPISODIC_ACTION}\b",
+    re.I,
+)
+_EPISODIC_ACTION_ZH = re.compile(
+    r"(?:我|我们)[^。！？]{0,25}(?:参加|拜访|购买|买|修理|提交|完成|收到)了"
+)
+_EVENT_REFERENT = re.compile(
+    r"\b(?:I|we|my|our|the narrator)\b",
+    re.I,
+)
+_EVENT_ANCHOR = re.compile(
+    rf"\b(?:{_EPISODIC_ACTION}|events?|trips?|workshops?|ceremon(?:y|ies)|"
+    r"festivals?|meetings?|concerts?|weddings?|visit|arrival|departure|completion|submission|"
+    r"gradua(?:tion|ted)|purchase|delivery|appointment)\b",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -45,6 +121,32 @@ class QueryPlan:
     subqueries: tuple[str, ...] = ()
     context: dict[str, str] | None = None
     query_object: str | None = None
+
+
+def is_episodic_query(question: str, *, plan: QueryPlan) -> bool:
+    """Select explicit past events and artifacts of prior conversations."""
+    if plan.intent in {"personalize", "previous"}:
+        return False
+    # An upcoming visit may motivate a request for a past recommendation.
+    # Check that artifact before excluding questions focused on future plans.
+    if is_past_artifact_query(question):
+        return True
+    if (_NON_EPISODIC_FOCUS.search(question) or _NON_EPISODIC_CUE.search(question)
+            or _INSTRUCTION_FOCUS.search(question)):
+        return False
+    if _EPISODIC_ACTION_REQUEST.search(question) or _EPISODIC_ACTION_ZH.search(question):
+        return True
+    return (
+        plan.intent in {"temporal_order", "temporal_relation"}
+        and bool(_EVENT_REFERENT.search(question) and _EVENT_ANCHOR.search(question))
+    )
+
+
+def is_past_artifact_query(question: str) -> bool:
+    """Identify requests that refer to a specific earlier conversation artifact."""
+    return bool(_PAST_ARTIFACT.search(question) and not (
+        _NON_EPISODIC_FOCUS.search(question) or _INSTRUCTION_FOCUS.search(question)
+    ))
 
 
 def _event_order(question: str) -> bool:
@@ -77,6 +179,67 @@ def period_reference(question: str) -> bool:
     return bool(re.search(_PERIOD_REFERENCE, question, re.I) or _named_past_month(question))
 
 
+def count_request(question: str) -> bool:
+    """Ask for the number of entities, not a date interval or a frequency."""
+    match = re.match(r"^\s*how many\b(.+)", question, re.I)
+    if not match:
+        return False
+    rest = match[1].lstrip()
+    if re.match(rf"{_TIME_UNIT}\b", rest, re.I) or re.match(r"times?\b", rest, re.I):
+        return False
+    return True
+
+
+def quantity_state_intent(question: str) -> str | None:
+    """Recognize a requested stock, threshold, or cumulative snapshot."""
+    if not count_request(question) or re.search(
+        r"\b(?:combined|altogether|both|each|excluding|except|simultaneously)\b", question, re.I,
+    ):
+        return None
+    if re.search(r"\bas of\b", question, re.I):
+        return "historical"
+    if period_reference(question) or re.search(r"\b(?:since|between|before|after|during|when)\b", question, re.I):
+        return None
+    if re.search(
+        r"\b(?:currently|now|so far|to date)\b"
+        r"|\bdo (?:I|we) (?:have\b(?!\s+to\b)|own\b|lead\b|need to reach\b)"
+        r"|\bcan (?:I|we) redeem\b",
+        question, re.I,
+    ):
+        return "current"
+    return None
+
+
+def sum_request(question: str) -> bool:
+    """Ask for a total over several amounts rather than one remembered value."""
+    return bool(
+        re.match(r"^\s*how much\b", question, re.I)
+        and re.search(r"\b(?:spend|spent|pay|paid|earn|earned|save|saved)\b", question, re.I)
+    )
+
+
+def average_request(question: str) -> bool:
+    return bool(re.search(r"\b(?:average|mean)\b", question, re.I))
+
+
+def duration_request(question: str) -> bool:
+    """Ask how long a state or activity lasted, rather than asking its value."""
+    return bool(re.match(
+        r"^\s*how long\s+(?:have|had|has|did|was|were|does|do|will)\b", question, re.I,
+    ))
+
+
+def change_request(question: str) -> bool:
+    return bool(re.match(
+        r"^\s*what (?:is|was) the (?:approximate |overall )?(?:increase|decrease|change|difference)\b",
+        question, re.I,
+    ))
+
+
+def clock_lookup(question: str) -> bool:
+    return bool(re.match(r"^\s*what (?:time|day|date) did\b", question, re.I))
+
+
 def _named_past_month(question: str) -> re.Match[str] | None:
     month = re.search(_NAMED_MONTH, question, re.I)
     if month and (month[2] or re.search(r"\b(?:did|had|have|was|were)\b", question, re.I)):
@@ -95,10 +258,14 @@ def query_intent(question: str) -> str:
         return "compare"
     if re.search(r"\bwhen I (?:just )?started\b", question, re.I) and re.search(r"\bnow\b", question, re.I):
         return "compare"
-    if re.search(rf"^\s*how (?:many {_TIME_UNIT}|long)\b", question, re.I) and re.search(
-        r"\b(?:ago|between|before|after|since|until|did it take|(?:have|had) passed)\b"
-        r"|\b(?:had I been|have I been) .+?\bwhen\b",
-        question, re.I,
+    if (
+        re.search(rf"^\s*how (?:many {_TIME_UNIT}|long)\b", question, re.I)
+        and re.search(
+            r"\b(?:ago|between|before|after|since|until|did it take|(?:have|had) passed)\b"
+            r"|\b(?:had I been|have I been) .+?\bwhen\b",
+            question, re.I,
+        )
+        and not _COMBINED_DURATION.match(question)
     ):
         return "temporal_relation"
     if re.search(
@@ -114,16 +281,20 @@ def query_intent(question: str) -> str:
         return "compare"
     if _personalized_request(question):
         return "personalize"
+    if duration_request(question):
+        return "aggregate" if _COMBINED_DURATION.match(question) else "temporal_relation"
+    state_intent = quantity_state_intent(question)
+    if state_intent is not None:
+        return state_intent
+    if average_request(question) or sum_request(question) or count_request(question):
+        return "aggregate"
+    if change_request(question):
+        return "quantity_compare"
+    if clock_lookup(question):
+        return "historical"
     if re.search(r"\b(currently|now)\b|现在|目前", question, re.I) and not re.search(
         r"\b(since|between|before|last|past|during)\b", question, re.I
     ):
-        return "current"
-    # A count can be a single state. Only treat clear present-state predicates
-    # as lookups here; questions about accumulated actions use the aggregate path.
-    if re.search(
-        r"^\s*how many\b.*\b(?:do I have\b(?!\s+to\b)|do I (?:own|lead)\b|do I need to reach\b|can I redeem\b)",
-        question, re.I,
-    ) and not re.search(r"\b(total|combined|since|between|before|last|past|during)\b", question, re.I):
         return "current"
     if re.search(
         r"^\s*(?:how many|what (?:is|was) (?:the )?(?:total|number|sum|combined (?:cost|amount|weight|distance))|list all)\b"
@@ -193,15 +364,21 @@ def _time(question: str, asked_at: datetime) -> tuple[datetime | None, tuple[dat
     if re.search(r"\byesterday\b|昨天", question, re.I):
         start, end = _day(today - timedelta(days=1))
         return end, (start, end)
-    if re.search(r"\blast week\b|上周", question, re.I):
+    if re.search(r"\b(?:last|the past|past) week\b|上周", question, re.I):
         end = today - timedelta(days=today.weekday())
         return None, (end - timedelta(days=7), end - timedelta(microseconds=1))
-    if re.search(r"\blast month\b|上个月", question, re.I):
+    if re.search(r"\b(?:last|the past|past) month\b|上个月", question, re.I):
         end = today.replace(day=1)
         return None, (_months_before(end, 1), end - timedelta(microseconds=1))
-    if re.search(r"\blast year\b|去年", question, re.I):
+    if re.search(r"\b(?:last|the past|past) year\b|去年", question, re.I):
         end = today.replace(month=1, day=1)
         return None, (end.replace(year=end.year - 1), end - timedelta(microseconds=1))
+    if re.search(r"\bthis year\b|今年", question, re.I):
+        return None, (today.replace(month=1, day=1), asked_at)
+    if re.search(r"\bthis month\b|本月", question, re.I):
+        return None, (today.replace(day=1), asked_at)
+    if re.search(r"\bthis week\b|本周", question, re.I):
+        return None, (today - timedelta(days=today.weekday()), asked_at)
     since_start = re.search(_SINCE_START, question, re.I)
     if since_start:
         unit = since_start[1].lower()
@@ -325,19 +502,22 @@ def _anchors(question: str, intent: str) -> tuple[str, ...]:
     return anchors
 
 
-def plan_query(question: str, *, asked_at: datetime) -> QueryPlan:
+def plan_query(question: str, *, asked_at: datetime, structured: bool = False) -> QueryPlan:
     """Plan retrieval from the question and its date.
 
     ``last week/month/year`` denotes the preceding calendar period; numbered
     ``last/past N`` periods are rolling. Relative dates such as ``two weeks
     ago`` are hints to the matching calendar day, week or month. A caller's
-    explicit target time takes precedence over an inferred time.
+    explicit target time takes precedence over an inferred time. Structured
+    plans recognize event-date lookups and explicit combined durations.
     """
     require_timestamp(asked_at, "asked_at")
     intent = query_intent(question)
     if intent == "personalize":
         return QueryPlan(intent)
     target, interval = _time(question, asked_at)
+    if structured and (titles := _COMBINED_DURATION.match(question)):
+        return QueryPlan("aggregate", target, interval, tuple(title[1:-1] for title in titles.groups()))
     if intent in {"compare", "quantity_compare", "temporal_order", "temporal_relation"}:
         # A date in a comparison denotes one side, not a replacement for now.
         target = None
@@ -345,4 +525,8 @@ def plan_query(question: str, *, asked_at: datetime) -> QueryPlan:
         target, interval = None, None
     elif (target is not None or interval is not None) and intent in {"current", "recall"}:
         intent = "historical"
+    if structured and intent in {"current", "recall", "historical"} and (
+        _WHEN_LOOKUP.match(question) or interval is not None and _PAST_ACTION.search(question)
+    ):
+        intent = "time_lookup"
     return QueryPlan(intent, target, interval, _anchors(question, intent))

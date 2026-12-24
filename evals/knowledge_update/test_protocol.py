@@ -5,6 +5,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from duetmem.memory.answering import ENTITY_RECALL, ORDINARY_RECALL, REVISION_RECALL
+from duetmem.memory.arithmetic import ArithmeticOperand, ArithmeticResult
+
 from .fixtures import smoke
 from .protocol import (
     ARCHIVE, DATASET, fingerprint, freeze_native, freeze_question, json_ready, json_text,
@@ -12,7 +15,7 @@ from .protocol import (
 )
 from .runner import (
     SYSTEM, answer_request, load_judge, main, parse_answer, prepare, resolve_query_spec,
-    validate_cached_claims,
+    retry_grounded_arithmetic, structured_answer, validate_cached_claims,
 )
 
 
@@ -38,16 +41,92 @@ def example():
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_structured_policy_routes_time_lookup_and_duration_without_changing_baselines(self):
+        snapshot = {"question": "Which novel did I finish a week ago?",
+                    "as_of": "2023-04-18T12:00:00+00:00"}
+        mode, builder, spec = answer_request(snapshot, "structured")
+        self.assertEqual(mode, "time_lookup")
+        self.assertIsNone(spec)
+        self.assertIn("event-time constraint", builder(snapshot, "original turns")[0]["content"])
+        self.assertIn("2023-04-10 to 2023-04-16", builder(snapshot, "")[1]["content"])
+
+        snapshot["question"] = "How long did I take to finish 'The Test' and 'The Example' combined?"
+        mode, _, spec = answer_request(snapshot, "structured")
+        self.assertEqual(mode, "integration_compute")
+        self.assertEqual(spec.operation, "duration_sum")
+        # Combined durations are numerical even without the structured planner,
+        # so the plain verified baseline now uses the integration prompt.
+        self.assertEqual(answer_request(snapshot, "verified")[0], "integrate")
+
+    def test_structured_repair_preserves_missing_operand_and_revalidates(self):
+        messages = [{"role": "user", "content": "[taxi] I was told the taxi costs about $60."}]
+        missing = ArithmeticResult(
+            "difference", "insufficient", None, None, "No verified bus price.", (), (), ("bus price",),
+        )
+        complete = Mock(side_effect=[missing, None])
+        result = structured_answer("arithmetic", (messages, "bind_arithmetic_operands", json.loads),
+                                   complete=complete, count=lambda prompt: len(json_text(prompt)), budget=4096)
+        self.assertEqual(result["prediction"], "No verified bus price.")
+        self.assertEqual(result["cited_evidence_ids"], [])
+        self.assertTrue(result["abstain"])
+        self.assertEqual(result["verification_status"], "insufficient")
+        self.assertEqual(result["repair_status"], "invalid_extraction")
+        first, second = complete.call_args_list
+        self.assertEqual(first.args[0], messages)
+        self.assertIn(messages[0]["content"], second.args[0][-1]["content"])
+        self.assertIn("bus price", second.args[0][-1]["content"])
+        self.assertEqual(second.args[1], "bind_arithmetic_operands_repair")
+        self.assertIs(second.args[2], first.args[2])
+
+    def test_structured_repair_preserves_already_verified_value(self):
+        initial_operand = ArithmeticOperand("taxi", "$60 taxi", "taxi", "60", "$", 1, None)
+        changed_operand = ArithmeticOperand("taxi-other", "$120 taxi", "taxi", "120", "$", 1, None)
+        bus = ArithmeticOperand("bus", "$20 bus", "bus", "20", "$", 0, None)
+        initial = ArithmeticResult("difference", "insufficient", None, None, "No verified bus price.",
+                                   ("taxi",), (initial_operand,))
+        changed = ArithmeticResult("difference", "complete", "100", "$", "$100",
+                                   ("taxi-other", "bus"), (changed_operand, bus))
+        complete = Mock(side_effect=[initial, changed])
+        result = structured_answer(
+            "arithmetic", ([{"role": "user", "content": "Taxi and bus turns."}], "bind", json.loads),
+            complete=complete, count=lambda prompt: len(json_text(prompt)), budget=4096,
+        )
+        self.assertEqual(result["repair_status"], "changed_verified_operands")
+        self.assertEqual(result["verification_status"], "insufficient")
+        self.assertIn("$60", result["prediction"])
+        self.assertEqual(result["cited_evidence_ids"], ["taxi"])
+        self.assertTrue(result["abstain"])
+
+    def test_structured_repair_can_complete_with_verified_evidence_within_budget(self):
+        messages = [{"role": "user", "content": "Date candidates and evidence."}]
+        valid = ArithmeticResult("sum", "complete", "1300", "USD", "Total: $1300.", ("actual",), ())
+        complete = Mock(side_effect=[None, valid])
+        result = structured_answer("arithmetic", (messages, "bind_arithmetic_operands", json.loads),
+                                   complete=complete, count=lambda prompt: len(json_text(prompt)), budget=4096)
+        self.assertEqual(result["initial_verification_status"], "invalid_extraction")
+        self.assertEqual(result["repair_status"], "complete")
+        self.assertFalse(result["abstain"])
+        self.assertEqual(result["cited_evidence_ids"], ["actual"])
+
+        not_called = Mock()
+        result = structured_answer("arithmetic", (messages, "bind_arithmetic_operands", json.loads),
+                                   complete=not_called, count=lambda prompt: 4097, budget=4096)
+        not_called.assert_not_called()
+        self.assertEqual(result["verification_status"], "prompt_over_budget")
+        self.assertTrue(result["abstain"])
+
     def test_personalized_request_uses_conditional_template_at_assembly(self):
         item, archived = example()
         item["question"] = archived["question"] = (
-            "I've been feeling nostalgic lately. Do you think it would be a good idea "
-            "to attend my high school reunion?"
+            "I miss competing in debates. Do you think it would be a good idea to join my school's "
+            "alumni debate night?"
         )
         item["haystack_sessions"][1][0]["content"] = "I loved the high school debate team."
         snapshot, _ = freeze_question(item, archived)
         mode, builder, arithmetic = answer_request(snapshot, "grounded")
-        count = lambda messages: len(json_text(messages).encode("utf-8"))
+        def count(messages):
+            return len(json_text(messages).encode("utf-8"))
+
         recalled, messages, actual = prepare(
             snapshot, {}, "raw", count, 3000, messages_for=builder,
         )
@@ -63,13 +142,13 @@ class ProtocolTests(unittest.TestCase):
     def test_named_total_routes_to_operand_extraction(self):
         item, archived = example()
         item["question"] = archived["question"] = (
-            "What is the total amount I spent on the designer handbag and high-end skincare products?"
+            "What is the total amount I spent on the leather satchel and high-end drawing products?"
         )
         snapshot, _ = freeze_question(item, archived)
         mode, builder, arithmetic = answer_request(snapshot, "grounded")
         self.assertEqual(mode, "arithmetic")
         self.assertIsNotNone(arithmetic)
-        messages = builder(snapshot, "[test:s2:0] I bought skincare products for $500.")
+        messages = builder(snapshot, "[test:s2:0] I bought drawing products for $500.")
         self.assertIn("[test:s2:0]", messages[-1]["content"])
         self.assertNotIn("gold-only", json_text(messages))
 
@@ -84,21 +163,23 @@ class ProtocolTests(unittest.TestCase):
 
     def test_temporal_answer_anchors_relative_dates_to_their_own_reference(self):
         item, archived = example()
-        item["question"] = archived["question"] = "Who did I meet with during the lunch last Tuesday?"
+        item["question"] = archived["question"] = "Who did I meet at the lunch seminar last Tuesday?"
         item["question_date"] = "2023/04/18 (Tue) 12:00"
         item["haystack_dates"] = ["2023/04/10 (Mon) 12:00", "2023/04/11 (Tue) 12:00"]
-        item["haystack_sessions"][1][0]["content"] = "I caught up with Emma over lunch today."
+        item["haystack_sessions"][1][0]["content"] = "I caught up with Clara over lunch today."
         snapshot, _ = freeze_question(item, archived)
 
         mode, builder, arithmetic = answer_request(snapshot, "grounded")
-        count = lambda messages: len(json_text(messages).encode("utf-8"))
+        def count(messages):
+            return len(json_text(messages).encode("utf-8"))
+
         _, messages, actual = prepare(snapshot, {}, "raw", count, 3000, messages_for=builder)
 
         self.assertEqual(mode, "temporal")
         self.assertIsNone(arithmetic)
         self.assertIn("against that turn's session date", messages[0]["content"])
         self.assertIn("Calendar hint from the question: 2023-04-11", messages[1]["content"])
-        self.assertIn("I caught up with Emma over lunch today.", messages[1]["content"])
+        self.assertIn("I caught up with Clara over lunch today.", messages[1]["content"])
         self.assertEqual(actual, count(messages))
 
     def test_temporal_order_checks_dates_without_inventing_a_window(self):
@@ -114,31 +195,67 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn("Calendar hint", messages[1]["content"])
 
     def test_grounded_lookup_prioritizes_the_requested_detail(self):
-        snapshot = {"question": "What type of bulb did I replace in my bedside lamp?",
+        snapshot = {"question": "What type of bulb did I put in my desk light?",
                     "as_of": "2023-03-01T00:00:00+00:00"}
         _, grounded, _ = answer_request(snapshot, "grounded")
         _, legacy, _ = answer_request(snapshot, "legacy")
 
-        prompt = grounded(snapshot, "I have been using a Philips LED bulb in my bedside lamp.")[0]["content"]
+        prompt = grounded(snapshot, "I have been using a Philips LED bulb in my desk light.")[0]["content"]
 
         self.assertIn("Answer the exact question", prompt)
         self.assertIn("details the question did not request", prompt)
         self.assertEqual(legacy(snapshot, "")[0]["content"], SYSTEM)
 
+    def test_grounded_retry_routes_recall_by_answer_requirement(self):
+        at = "2023-03-01T00:00:00+00:00"
+        where = {"question": "Where did I redeem a $3 voucher for art supplies?", "as_of": at}
+        sequence = {"question": "Can you remind me of the shift rotation for Sunday?", "as_of": at}
+        version = {"question": "Is my cousin using the same study routine as me now?", "as_of": at}
+        relocation = {"question": "Where did Mira move after her recent relocation for work?", "as_of": at}
+        stock = {"question": "How many collectible items do I own in total?", "as_of": at}
+        _, direct, _ = answer_request(where, "grounded_retry")
+        _, generic, _ = answer_request(sequence, "grounded_retry")
+        _, revised, _ = answer_request(version, "grounded_retry")
+        _, moved, _ = answer_request(relocation, "grounded_retry")
+        self.assertEqual(direct(where, "")[0]["content"], ENTITY_RECALL)
+        self.assertEqual(generic(sequence, "")[0]["content"], ORDINARY_RECALL)
+        self.assertEqual(revised(version, "")[0]["content"], REVISION_RECALL)
+        self.assertEqual(moved(relocation, "")[0]["content"], REVISION_RECALL)
+        mode, grounded, calculation = answer_request(stock, "grounded_retry")
+        self.assertEqual((mode, calculation), ("recall", None))
+        self.assertEqual(grounded(stock, "")[0]["content"], REVISION_RECALL)
+
+    def test_grounded_retry_uses_supported_calculations(self):
+        at = "2023-03-01T00:00:00+00:00"
+        count = {"question": "How many rare items did I find at the market?", "as_of": at}
+        total = {"question": "How much have I spent on presents for my aunt?", "as_of": at}
+        interval = {"question": "How many days before the team meeting did I attend the workshop?", "as_of": at}
+        mode, _, calculation = answer_request(count, "grounded_retry")
+        self.assertEqual(
+            (mode, calculation.operation, calculation.counted), ("arithmetic", "count", "rare items"),
+        )
+        mode, _, calculation = answer_request(total, "grounded_retry")
+        self.assertEqual((mode, calculation.operation), ("arithmetic", "sum_all"))
+        mode, _, calculation = answer_request(interval, "grounded_retry")
+        self.assertEqual((mode, calculation.operation), ("temporal_compute", "days_before"))
+        # The grounded control keeps its prompt-only behavior.
+        self.assertEqual(answer_request(count, "grounded")[0], "integrate")
+        self.assertEqual(answer_request(total, "grounded")[0], "integrate")
+
     def test_run_computes_total_after_one_operand_extraction(self):
         item, archived = example()
         item["question"] = archived["question"] = (
-            "What is the total amount I spent on the designer handbag and high-end skincare products?"
+            "What is the total amount I spent on the leather satchel and high-end drawing products?"
         )
-        first = "I spent $800 on a designer handbag."
-        second = "I paid $500 for high-end skincare products."
+        first = "I spent $800 on a leather satchel."
+        second = "I paid $500 for high-end drawing products."
         item["haystack_sessions"][0][0]["content"] = first
         item["haystack_sessions"][1][0]["content"] = second
         snapshot, _ = freeze_question(item, archived)
         payload = {"operands": [
-            {"source_id": "test:s1:0", "quote": first, "item": "designer handbag",
+            {"source_id": "test:s1:0", "quote": first, "item": "leather satchel",
              "amount": "$800", "slot": 0, "group": None},
-            {"source_id": "test:s2:0", "quote": second, "item": "high-end skincare products",
+            {"source_id": "test:s2:0", "quote": second, "item": "high-end drawing products",
              "amount": "$500", "slot": 1, "group": None},
         ]}
         client = Mock()
@@ -164,10 +281,10 @@ class ProtocolTests(unittest.TestCase):
     def test_verified_arithmetic_runs_program_result_and_records_evidence(self):
         item, archived = example()
         item["question"] = archived["question"] = (
-            "What is the total amount I spent on the designer handbag and high-end skincare products?"
+            "What is the total amount I spent on the leather satchel and high-end drawing products?"
         )
-        item["haystack_sessions"][0][0]["content"] = "I spent $800 on a designer handbag."
-        item["haystack_sessions"][1][0]["content"] = "I paid $500 for high-end skincare products."
+        item["haystack_sessions"][0][0]["content"] = "I spent $800 on a leather satchel."
+        item["haystack_sessions"][1][0]["content"] = "I paid $500 for high-end drawing products."
         snapshot, _ = freeze_question(item, archived)
         client = Mock()
 
@@ -189,7 +306,7 @@ class ProtocolTests(unittest.TestCase):
             root = Path(scratch)
             write_jsonl(root / "inputs.jsonl", [snapshot])
             main(["run", "--inputs", str(root), "--output", str(root / "run"), "--arm", "raw",
-                  "--tokenizer", str(root)])
+                  "--tokenizer", str(root), "--answer-policy", "verified"])
             row, = read_jsonl(root / "run/predictions.jsonl")
         self.assertEqual(row["answer_policy"], "verified")
         self.assertEqual(row["answer_path"], "verified")
@@ -201,12 +318,12 @@ class ProtocolTests(unittest.TestCase):
 
     def test_verified_time_computes_or_falls_back_once_to_the_same_evidence(self):
         item, archived = example()
-        item["question"] = archived["question"] = "How many days ago did I meet Emma?"
-        item["haystack_sessions"][1][0]["content"] = "I caught up with Emma over lunch today."
+        item["question"] = archived["question"] = "How many days ago did I meet Clara?"
+        item["haystack_sessions"][1][0]["content"] = "I caught up with Clara over lunch today."
         snapshot, _ = freeze_question(item, archived)
         client = Mock()
-        operand = {"slot": 0, "source_id": "test:s2:0", "quote": "I caught up with Emma over lunch today",
-                   "event": "I caught up with Emma", "time": "today"}
+        operand = {"slot": 0, "source_id": "test:s2:0", "quote": "I caught up with Clara over lunch today",
+                   "event": "I caught up with Clara", "time": "today"}
 
         def complete(messages, qid, phase, parse):
             if phase == "extract_temporal_operands":
@@ -229,7 +346,7 @@ class ProtocolTests(unittest.TestCase):
                 root = Path(scratch)
                 write_jsonl(root / "inputs.jsonl", [snapshot])
                 main(["run", "--inputs", str(root), "--output", str(root / "run"), "--arm", "raw",
-                      "--tokenizer", str(root)])
+                      "--tokenizer", str(root), "--answer-policy", "verified"])
                 row, = read_jsonl(root / "run/predictions.jsonl")
                 self.assertEqual(client.complete.call_count, calls)
                 self.assertEqual(row["answer_mode"], "temporal_compute")
@@ -238,7 +355,59 @@ class ProtocolTests(unittest.TestCase):
                 self.assertEqual(row["prediction"], "23 days ago")
                 fields = ("messages", "fallback_messages") if calls == 2 else ("messages",)
                 for field in fields:
-                    self.assertIn("I caught up with Emma over lunch today.", row[field][-1]["content"])
+                    self.assertIn("I caught up with Clara over lunch today.", row[field][-1]["content"])
+
+    def test_default_policy_retries_only_incomplete_grounded_arithmetic(self):
+        item, archived = example()
+        item["question"] = archived["question"] = "What is the total amount I spent on coffee and tea?"
+        item["haystack_sessions"][0][0]["content"] = "I spent $8 on coffee."
+        item["haystack_sessions"][1][0]["content"] = "I paid $5 for tea."
+        snapshot, _ = freeze_question(item, archived)
+        client = Mock()
+
+        def complete(messages, qid, phase, parse, **options):
+            if phase == "extract_operands":
+                return parse('{"operands":[]}')
+            self.assertEqual(phase, "retry_arithmetic_binding")
+            self.assertEqual(options, {"max_attempts": 1, "json_object": True})
+            choices = json.loads(messages[-1]["content"])["mentions"]
+            return parse(json.dumps({"bindings": [
+                {"mention_id": mention["id"], "slot": {"$8": 0, "$5": 1}[mention["amount"]]}
+                for mention in choices
+            ]}))
+
+        client.complete.side_effect = complete
+        with (
+            TemporaryDirectory() as scratch,
+            patch("evals.knowledge_update.runner.Client", return_value=client),
+            patch("evals.knowledge_update.runner.tokenizer_counter", return_value=lambda m: len(json_text(m))),
+            patch("evals.knowledge_update.runner.model_manifest", return_value={}),
+        ):
+            root = Path(scratch)
+            write_jsonl(root / "inputs.jsonl", [snapshot])
+            main(["run", "--inputs", str(root), "--output", str(root / "run"), "--arm", "raw",
+                  "--tokenizer", str(root)])
+            row, = read_jsonl(root / "run/predictions.jsonl")
+        self.assertEqual(client.complete.call_count, 2)
+        self.assertEqual(row["answer_policy"], "grounded_retry")
+        self.assertEqual(row["answer_path"], "verified_arithmetic_retry")
+        self.assertEqual(row["arithmetic_result"]["value"], "13")
+        self.assertEqual(row["initial_verification_status"], "insufficient")
+        self.assertEqual(row["cited_evidence_ids"], ["test:s1:0", "test:s2:0"])
+
+    def test_retry_budget_and_invalid_response_keep_grounded_result(self):
+        baseline = ArithmeticResult("sum", "partial", "8", "$", "Confirmed subtotal: $8.", ("source",), ())
+        retry = ([{"role": "user", "content": "original spans"}], json.loads)
+        for size, expected in ((21, "prompt_over_budget"), (20, "invalid_response")):
+            with self.subTest(size=size), patch("evals.knowledge_update.runner.arithmetic_binding_retry", return_value=retry):
+                complete = Mock(side_effect=ValueError("truncated"))
+                result, diagnostics = retry_grounded_arithmetic(
+                    Mock(), {"question": "A total?"}, Mock(), baseline,
+                    complete=complete, count=lambda _: size, budget=20,
+                )
+                self.assertIs(result, baseline)
+                self.assertEqual(diagnostics["repair_status"], expected)
+                self.assertEqual(complete.call_count, int(size <= 20))
 
     def test_fixed_policy_summary_requires_equal_evidence_and_controls(self):
         from .protocol import FINAL_TURN_SOURCE
@@ -365,7 +534,9 @@ class ProtocolTests(unittest.TestCase):
 
     def test_complete_request_budget_and_citation_validation(self):
         snapshot, _ = freeze_question(*example())
-        count = lambda messages: len(json.dumps(messages))
+        def count(messages):
+            return len(json.dumps(messages))
+
         recalled, messages, actual = prepare(snapshot, {}, "raw", count, 2000)
         self.assertEqual(actual, count(messages))
         self.assertLessEqual(actual, 2000)
@@ -421,7 +592,9 @@ class ProtocolTests(unittest.TestCase):
         native, _ = freeze_native(item, {"question_id": "test", "question": item["question"],
                                         "candidates": raw["candidates"][:1]})
         rows = []
-        count = lambda messages: len(json_text(messages).encode("utf-8"))
+        def count(messages):
+            return len(json_text(messages).encode("utf-8"))
+
         for snapshot in (raw, native):
             source = snapshot["candidate_source"]
             shared = {"question_id": "test", "candidate_source": source,
@@ -464,7 +637,9 @@ class ProtocolTests(unittest.TestCase):
         snapshot, _ = freeze_question(*example())
         fact = {"subject": "user", "attribute": "code", "kind": "state", "value": "new",
                 "valid_from": "2023-05-02T00:00:00+00:00", "evidence_ids": ["test:s2:0"]}
-        count = lambda messages: len(json.dumps(messages))
+        def count(messages):
+            return len(json.dumps(messages))
+
         recalled, messages, _ = prepare(snapshot, {"versions": [fact]}, "duetmem", count, 3000,
                                        {"target_at": "2023-05-01T00:00:00+00:00",
                                         "provenance": {"kind": "manual", "note": "selector diagnostic"}})

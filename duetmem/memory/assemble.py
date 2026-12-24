@@ -3,7 +3,7 @@
 from collections.abc import Callable, Mapping, Sequence
 from itertools import product
 
-from .models import Event, Evidence, FactBundle, Policy, Recall, require_text
+from .models import Event, Evidence, EvidenceGroup, FactBundle, Policy, Recall, require_text
 from .render import render
 
 
@@ -22,6 +22,18 @@ def _unique_evidence(items: Sequence[Evidence]) -> tuple[Evidence, ...]:
     return tuple(found.values())
 
 
+def _ranked_anchor_pairs(groups: Sequence[Sequence[Evidence]], *, prefer_distinct: bool) -> list[tuple[Evidence, Evidence]]:
+    pairs = sorted(
+        product(*(enumerate(group) for group in groups)),
+        key=lambda pair: (
+            prefer_distinct and pair[0][1].id == pair[1][1].id,
+            pair[0][0] + pair[1][0],
+            max(pair[0][0], pair[1][0]),
+        ),
+    )
+    return [(first, second) for (_, first), (_, second) in pairs]
+
+
 def assemble(
     bundles: Sequence[FactBundle],
     raw_evidence: Sequence[Evidence],
@@ -36,6 +48,8 @@ def assemble(
     count_tokens: Callable[[str], int] = _estimate_tokens,
     raw_first: int = 0,
     anchor_groups: Sequence[Sequence[Evidence]] = (),
+    anchor_labels: Sequence[str] = (),
+    prefer_distinct_anchors: bool = False,
 ) -> Recall:
     """Keep complete bundles, compatible records with sources, then raw turns.
 
@@ -53,6 +67,8 @@ def assemble(
         raise ValueError("token_budget must be a non-negative integer")
     if type(raw_first) is not int or raw_first < 0:
         raise ValueError("raw_first must be a non-negative integer")
+    if anchor_labels and len(anchor_labels) != len(anchor_groups):
+        raise ValueError("Each labeled anchor must have a candidate group")
     bundle_pool = tuple(bundles)
     raw_pool = _unique_evidence(tuple(raw_evidence))
     extra_policy_sources = {
@@ -84,6 +100,7 @@ def assemble(
             *(item for bundle in selected for item in (*bundle.evidence, *bundle.prior_evidence)),
             *supplement, *originals,
         ))
+        retained_ids = {item.id for item in sources}
         return Recall(
             facts=tuple(bundle.current for bundle in selected),
             policies=tuple(overrides.get("policies", kept_policies)),
@@ -95,6 +112,10 @@ def assemble(
             bundles=tuple(selected),
             raw_evidence=tuple(originals),
             unsupported=tuple(overrides.get("unsupported", kept_notes)),
+            evidence_groups=tuple(
+                EvidenceGroup(label, tuple(dict.fromkeys(item.id for item in group if item.id in retained_ids)))
+                for label, group in zip(anchor_labels, anchor_groups)
+            ),
         )
 
     def fits(**overrides) -> bool:
@@ -108,11 +129,7 @@ def assemble(
             [raw_by_id[item.id] for item in group if item.id in raw_by_id]
             for group in anchor_groups
         ]
-        pairs = sorted(
-            product(*(enumerate(group) for group in groups)),
-            key=lambda pair: (pair[0][0] + pair[1][0], max(pair[0][0], pair[1][0])),
-        )
-        for (_, first), (_, second) in pairs:
+        for first, second in _ranked_anchor_pairs(groups, prefer_distinct=prefer_distinct_anchors):
             originals = _unique_evidence((first, second))
             if fits(raw_evidence=originals):
                 kept_raw.extend(originals)

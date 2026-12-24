@@ -8,11 +8,11 @@
 
 本阶段维持现有嵌入和重排配置。原文落库与抽取事务拆分、Qwen3-4B 检索、带干扰的完整历史、遗忘、`reflect` 和程序性策略正式评测列为后续工作。现有写入、更新和程序性接口纳入回归检查，评测统一设 `policy_limit=0`。
 
-在答案相关会话版本上，RAW-RAG 总体答对 445/500，知识更新答对 72/78。Mem0 在知识更新答对 71/78，覆盖了 RAW-RAG 错的全部 6 题，其中 3 题涉及错误前提。这 6 题用于开发诊断。 [核心设计](docs/architecture.md) · [实验口径与历史结果](docs/benchmarks.md)
+在答案相关会话版本上，RAW-RAG 总体答对 445/500，知识更新答对 72/78。Mem0 在知识更新答对 71/78，覆盖了 RAW-RAG 错的全部 6 题，其中 3 题涉及错误前提。这 6 题用于开发诊断。 [核心设计](architecture.md) · [实验口径与历史结果](benchmarks-legacy.md)
 
 ## 2. 工作记忆与预算
 
-原型此前按渲染章节先收知识和历史，再收原文，紧预算下可能留下没有原文支持的结论。第一阶段以证据包（Bundle）为预算单位。 [装配实现](duetmem/memory/assemble.py) · [现有测试](tests/test_duetmem.py)
+原型此前按渲染章节先收知识和历史，再收原文，紧预算下可能留下没有原文支持的结论。第一阶段以证据包（Bundle）为预算单位。 [装配实现](../duetmem/memory/assemble.py) · [现有测试](../tests/test_duetmem.py)
 
 ```mermaid
 flowchart LR
@@ -34,7 +34,7 @@ flowchart LR
 
 ## 3. 版本、情境与证据不足
 
-写入继续使用现有 `revision.py`。召回侧在预算裁减前运行 `select_applicable(...)`，形成适用版本、冲突和回退理由。查询意图采用轻量规则和调用方参数，例如 `previous`、`before`、“之前”、“上一次”。识别不确定时交给原文路径。 [更新规则](duetmem/memory/revision.py) · [事实模型](duetmem/memory/models.py)
+写入继续使用现有 `revision.py`。召回侧在预算裁减前运行 `select_applicable(...)`，形成适用版本、冲突和回退理由。查询意图采用轻量规则和调用方参数，例如 `previous`、`before`、“之前”、“上一次”。识别不确定时交给原文路径。 [更新规则](../duetmem/memory/revision.py) · [事实模型](../duetmem/memory/models.py)
 
 | 机制 | 决策规则 |
 | --- | --- |
@@ -49,7 +49,7 @@ flowchart LR
 
 ## 4. 共享原文候选和三组对照
 
-从 RAW-RAG 归档把 78 道知识更新原题的 `retrieved` 窗口还原为有序完整回合。核对窗口终点及展开规则，固定题号、候选排名、窗口到回合映射、回合 ID、日期、角色和内容指纹。重叠窗口按同一回合 ID 去重，三组使用同一份展开结果。候选缺失或映射校验失败记为输入错误。 [候选冻结与输入格式](evals/knowledge_update/README.md#candidate-fidelity-and-label-isolation)
+从 RAW-RAG 归档把 78 道知识更新原题的 `retrieved` 窗口还原为有序完整回合。核对窗口终点及展开规则，固定题号、候选排名、窗口到回合映射、回合 ID、日期、角色和内容指纹。重叠窗口按同一回合 ID 去重，三组使用同一份展开结果。候选缺失或映射校验失败记为输入错误。 [候选冻结与输入格式](../evals/knowledge_update/README.md#candidate-fidelity-and-label-isolation)
 
 通过 `recall_from_candidates(bank_id, query, candidates, facts, ...)` 注入冻结候选。既有 `search_evidence` 保留给日常调用和后续长历史实验。评测在同一原文池内读取已人工核对或同一次 Qwen 抽取生成的事实，结构化结论的来源也必须在池内。
 
@@ -75,7 +75,7 @@ flowchart LR
 | `tests/test_duetmem.py` | 将原有预算测试改为检查结论与来源共同保留，增加精确历史、近似对象、冲突和原文回退用例。 |
 | `evals/knowledge_update/` | 冻结与统计协议 `protocol.py`、运行器 `runner.py`、人工用例 `fixtures.py` 和运行说明。 |
 
-`protocol.py` 筛选 78 道原题并加载冻结候选。`runner.py` 负责统一装配、回答及评分。逐题记录包括评测臂、题号、评分、输入 token、裁减数、事实包数量、实际证据回合及不确定提示。结果写入新运行目录，保留设置及输入指纹。 [评测运行方式](evals/knowledge_update/README.md) · [统一裁判](evals/knowledge_update/unified_judge.py)
+`protocol.py` 筛选 78 道原题并加载冻结候选。`runner.py` 负责统一装配、回答及评分。逐题记录包括评测臂、题号、评分、输入 token、裁减数、事实包数量、实际证据回合及不确定提示。结果写入新运行目录，保留设置及输入指纹。 [评测运行方式](../evals/knowledge_update/README.md) · [统一裁判](../evals/knowledge_update/unified_judge.py)
 
 ## 6. 实施顺序与验收
 

@@ -1,11 +1,12 @@
+import re
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import datetime
 from itertools import zip_longest
 
 from .arithmetic import arithmetic_spec, inventory_aliases, rank_operand_sources
-from .assemble import assemble
+from .assemble import _ranked_anchor_pairs, assemble
 from .extract import extraction_prompt, parse_extraction, segment_id, segments
 from .models import (
     Event,
@@ -25,6 +26,7 @@ from .models import (
 )
 from .procedure import assess
 from .query import plan_query
+from .render import render
 from .select import (
     FIRSTHAND_SEARCH_ROLES,
     Selection,
@@ -110,6 +112,21 @@ def _spread_sessions(items: Sequence[Evidence]) -> tuple[Evidence, ...]:
         else:
             leaders[item.session_id] = item
     return (*leaders.values(), *remaining)
+
+
+def _prefer_named_anchor(anchor: str, items: Sequence[Evidence]) -> tuple[Evidence, ...]:
+    terms = re.findall(r"\w+", anchor.casefold())
+    if terms and terms[0] in {"the", "my", "our", "your", "its", "his", "her", "their"}:
+        terms = terms[1:]
+    distinct = tuple(dict.fromkeys(items))
+    if not terms:
+        return distinct
+    phrase = " " + " ".join(terms) + " "
+    return tuple(sorted(
+        distinct,
+        key=lambda item: phrase in (" " + " ".join(re.findall(r"\w+", item.text.casefold())) + " "),
+        reverse=True,
+    ))
 
 
 class DuetMem:
@@ -285,6 +302,43 @@ class DuetMem:
         order = sorted(range(len(items)), key=scores.__getitem__, reverse=True)
         return tuple(items[position] for position in order[:limit])
 
+    def recall_episodic_evidence(
+        self,
+        bank_id: str,
+        query: str,
+        *,
+        asked_at: datetime,
+        exclude_ids: Collection[str] = (),
+        token_budget: int | None = None,
+        prefer_firsthand: bool = True,
+    ) -> tuple[Evidence, ...]:
+        """Read up to four new, whole original turns for an episodic evidence gap."""
+        require_text(bank_id, "bank_id")
+        _validate_recall(query, asked_at, token_budget)
+        if not query.strip() or token_budget == 0:
+            return ()
+        embedding = self.embed(query) if self.embed else None
+        with self.store.read_snapshot() as store:
+            candidates = store.search_evidence(bank_id, query, embedding, 16, as_of=asked_at)
+        seen = set(exclude_ids)
+        fresh = []
+        for item in candidates:
+            if item.id not in seen and item.recorded_at <= asked_at:
+                fresh.append(item)
+                seen.add(item.id)
+        ranked = self._best(query, fresh, lambda item: item.text, len(fresh))
+        if prefer_firsthand:
+            ranked = sorted(ranked, key=lambda item: item.role not in FIRSTHAND_SEARCH_ROLES)
+        kept: tuple[Evidence, ...] = ()
+        for item in ranked:
+            proposed = (*kept, item)
+            excerpt = Recall((), (), proposed, bundles=(), raw_evidence=proposed)
+            if token_budget is None or self.count_tokens(render(excerpt)) <= token_budget:
+                kept = proposed
+                if len(kept) == 4:
+                    break
+        return kept
+
     def recall_from_candidates(
         self,
         bank_id: str,
@@ -303,6 +357,7 @@ class DuetMem:
         arm: str = "duetmem",
         fact_limit: int = 8,
         anchor_groups: Sequence[Sequence[str]] = (),
+        group_evidence: bool = False,
     ) -> Recall:
         """Replay a caller-supplied, ranked snapshot without searching or using a model.
 
@@ -367,6 +422,7 @@ class DuetMem:
             count_tokens=self.count_tokens,
             raw_first=4 if plan.intent in _MULTI_EVIDENCE else 2 if plan.intent == "personalize" else 0,
             anchor_groups=pinned,
+            anchor_labels=plan.subqueries if group_evidence and len(plan.subqueries) == len(pinned) else (),
         )
 
     def recall(
@@ -394,6 +450,8 @@ class DuetMem:
         routes: frozenset[str] = ROUTES,
         failure_limit: int = 2,
         trace: dict | None = None,
+        cover_anchors: bool = False,
+        group_evidence: bool = False,
     ) -> Recall:
         """Select events, facts effective at as_of, usable policies and citing evidence.
 
@@ -401,13 +459,16 @@ class DuetMem:
         the planned effective time. Existing as_of-only calls use it for both
         times. evidence_limit caps supplementary original turns. trace, when
         supplied, receives retrieval and assembly details for local diagnosis.
+        cover_anchors opts into structured query planning and prefers evidence
+        for each named anchor within the existing evidence and token budgets.
+        group_evidence exposes retained sources by named anchor in working memory.
         """
         require_text(bank_id, "bank_id")
         visible_at = asked_at if asked_at is not None else as_of
         _validate_recall(query, visible_at, token_budget)
         if as_of is not None:
             require_timestamp(as_of, "as_of")
-        plan = plan_query(query, asked_at=visible_at)
+        plan = plan_query(query, asked_at=visible_at, structured=cover_anchors)
         as_of = as_of if as_of is not None else (plan.target_at or visible_at)
         complex_query = plan.intent in _MULTI_EVIDENCE
         personalize = plan.intent == "personalize"
@@ -473,9 +534,10 @@ class DuetMem:
                 before_rank = tuple(store.search_evidence(
                     bank_id, terms, vector, candidate_limit, as_of=visible_at, **search_options,
                 ))
-                rank_limit = len(before_rank) if spread else limit
+                cover_lane = cover_anchors and channel == "anchor"
+                rank_limit = len(before_rank) if spread or cover_lane else limit
                 after_rank = self._best(terms, before_rank, lambda item: item.text, rank_limit)
-                selected = _spread_sessions(after_rank)[:limit] if spread else after_rank
+                selected = _spread_sessions(after_rank)[:limit] if spread else after_rank[:limit]
                 firsthand_trace = None
                 if prefer_firsthand and limit and (channel == "anchor" or (channel == "query" and not anchors)):
                     topical = firsthand_query(terms)
@@ -509,6 +571,8 @@ class DuetMem:
                             selected = tuple(dict.fromkeys((*first[:2], *selected, *first)))[:limit]
                         else:
                             firsthand_leads = first
+                if cover_lane:
+                    selected = _prefer_named_anchor(terms, (*selected, *after_rank))[:limit]
                 sources_by_query.append((channel, terms, before_rank, after_rank, selected))
                 if firsthand_trace is not None:
                     sources_by_query.append(firsthand_trace)
@@ -519,6 +583,8 @@ class DuetMem:
                 # A shared hit should not consume an anchor's slot and let
                 # the unrestricted lane displace its next relevant turn.
                 leading = _merge_hits(anchor_groups, len(anchor_groups))
+                if cover_anchors and len(anchor_groups) == 2 and all(anchor_groups):
+                    leading = _ranked_anchor_pairs(anchor_groups, prefer_distinct=True)[0]
                 matches = _merge_hits([(item,) for item in leading] + groups, evidence_limit)
             elif firsthand_leads:
                 matches = _merge_hits([(item,) for item in firsthand_leads] + groups, evidence_limit)
@@ -630,6 +696,8 @@ class DuetMem:
             unsupported=selection.unsupported, token_budget=token_budget, count_tokens=self.count_tokens,
             raw_first=4 if complex_query else 2 if personalize else 1 if time_range is not None else 0,
             anchor_groups=anchor_groups,
+            anchor_labels=anchors if group_evidence else (),
+            prefer_distinct_anchors=cover_anchors,
         )
         if trace is not None:
             included = {item.id for item in result.evidence}
@@ -642,10 +710,12 @@ class DuetMem:
                                  "selected": tuple(item.id for item in selected)}
                                 for channel, terms, before, after, selected in sources_by_query),
                 anchors=tuple(
-                    {"query": terms, "candidate_ids": tuple(item.id for item in selected),
+                    {"query": terms, "before_rerank_ids": tuple(item.id for item in before),
+                     "after_rerank_ids": tuple(item.id for item in after),
+                     "candidate_ids": tuple(item.id for item in selected),
                      "merged_ids": tuple(item.id for item in selected if item.id in merged),
                      "included_ids": tuple(item.id for item in selected if item.id in included)}
-                    for channel, terms, _, _, selected in sources_by_query if channel == "anchor"
+                    for channel, terms, before, after, selected in sources_by_query if channel == "anchor"
                 ),
                 event_ids=tuple(event.id for event in events),
                 selected_facts=tuple(fact for fact, _ in selection.pairs),

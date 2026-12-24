@@ -3,8 +3,9 @@
 import json
 import re
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, localcontext
 
 from .models import Evidence
@@ -56,6 +57,13 @@ _MONEY = re.compile(
 _COST = re.compile(r"\b(?:spend|spent|pay|paid|fare|cost\w*|price\w*|invest\w*|bought|purchas\w*|refund\w*)\b", re.I)
 _UNCERTAIN = re.compile(r"\b(?:not|never|might|possibly|assuming|if|at least|up to|or more|or less)\b", re.I)
 _PLAN = re.compile(r"\b(?:would|could|will|plan(?:ning)? to|consider(?:ing)?|budget(?:ing)?|estimated?)\b", re.I)
+_EVENT_WINDOW = re.compile(
+    r"\b(?:in|during|within|over|for)\s+(?:the|my|our|its|their)\s+first\s+"
+    r"(?:[\w-]+\s+){0,2}(?:days?|weeks?|months?|years?)\b"
+    r"|\b(?:before|after|until|prior to)\s+(?:the|my|our|I|we|[a-z]+ing)\b"
+    r"|\bsince\s+(?!the (?:start|beginning) of (?:the|this) (?:year|month|week)\b)",
+    re.I,
+)
 _ONGOING = re.compile(
     r"\b(?:am|is|are|been|also been|still|currently)\s+(?:working|ongoing|doing)\b"
     r"|\b(?:keeping me|juggling|at the moment|in progress)\b",
@@ -76,6 +84,7 @@ class ArithmeticSpec:
     excluded: str = ""
     concurrent: bool = False
     direction: int = 1
+    period: tuple[datetime, datetime] | None = None
 
 
 @dataclass(frozen=True)
@@ -154,15 +163,28 @@ def rank_operand_sources(
     return tuple(sorted(sources, key=match, reverse=True))
 
 
-def arithmetic_spec(question: str, *, intent: str, subqueries: Sequence[str] = ()) -> ArithmeticSpec | None:
+def arithmetic_spec(
+    question: str, *, intent: str, subqueries: Sequence[str] = (), extended: bool = False,
+    time_range: tuple[datetime, datetime] | None = None,
+) -> ArithmeticSpec | None:
     """Activate only a supported operation whose scope is clear from the question."""
-    if period_reference(question) or re.search(
-        r"\b[0-9]{4}[-/][0-9]{2}[-/][0-9]{2}\b|\b(?:in|during) "
-        r"(?:january|february|march|april|may|june|july|august|september|october|november|december)\b",
-        question, re.I,
-    ):
-        # Scope validation here covers the named objects, not a dated ledger.
+    if intent == "aggregate" and _EVENT_WINDOW.search(question):
+        # The calendar planner does not resolve dates of referenced events.
+        # Using its window alone would silently include out-of-scope operands.
         return None
+    dated = bool(period_reference(question) or re.search(
+        r"\b[0-9]{4}[-/][0-9]{2}[-/][0-9]{2}\b|\b(?:in|during) "
+        r"(?:january|february|march|april|may|june|july|august|september|october|november|december)\b"
+        r"|\b(?:this|last|past|in the past)\s+(?:year|month|week)\b",
+        question, re.I,
+    ))
+    if dated and time_range is None:
+        # Without a resolved window the named objects cannot be scoped.
+        return None
+    if re.search(r"\bsince\b.+\bago\b", question, re.I):
+        # The planner's "N ago" hint is one day, not the start of the interval.
+        return None
+    period = time_range if dated else None
     items = tuple(subqueries)
     money = re.search(r"\b(?:amount|spend|spent|pay|paid|cost\w*|expensive|cheaper|sav(?:e|ed)|fare|price)\b", question, re.I)
     if not items and money and intent == "aggregate":
@@ -178,7 +200,7 @@ def arithmetic_spec(question: str, *, intent: str, subqueries: Sequence[str] = (
         and list(items) == sorted(items, key=question.index)
     )
     if money and proper_items and intent == "aggregate" and re.search(r"\b(?:total|combined|altogether|sum)\b", question, re.I):
-        return ArithmeticSpec("sum", items)
+        return ArithmeticSpec("sum", items, period=period)
     if money and proper_items and len(items) == 2 and intent == "quantity_compare":
         if re.search(r"\b(?:percent\w*|ratio|times|difference between)\b", question, re.I):
             return None
@@ -194,7 +216,27 @@ def arithmetic_spec(question: str, *, intent: str, subqueries: Sequence[str] = (
         )
         if match and all(_terms(item) for item in match.groups()) and _terms(match[1]) != _terms(match[2]):
             return ArithmeticSpec("difference", match.groups(), direction=-1)
-    count = re.match(r"\s*how many (.+?)\s+(?:are|were|have|did|do|was)\b", question, re.I)
+    if extended and intent == "aggregate" and not items and not re.search(r"\beach\b", question, re.I):
+        total = re.search(
+            r"\b(?:how much|total (?:amount|cost|sum)(?: of money)?)\b[^?.!]*?"
+            r"\b(?:spend|spent|pay|paid|earn|earned|save|saved)\b[^?.!]*?"
+            r"\b(?:on|for|from)\s+(.+?)[?.!]*$",
+            question, re.I,
+        )
+        if total and _terms(total[1]):
+            # The same requested item may occur in several sessions; every
+            # verified occurrence contributes to the total. A trailing time
+            # clause scopes the ledger rather than naming the item.
+            item = re.split(
+                r"\s+(?:since|in|during|last|this|past)\b", total[1].strip(), maxsplit=1, flags=re.I,
+            )[0].strip()
+            if _terms(item):
+                return ArithmeticSpec("sum_all", items=(item,), period=period)
+    count = re.match(r"\s*how many (.+?)\s+(?:are|were|have|did|do|was|does)\b", question, re.I)
+    if count is None:
+        # "How many X that I attended?" names the counted noun before a
+        # relative clause instead of before an auxiliary verb.
+        count = re.match(r"\s*how many (.+?)\s+(?:that|which)\s+I\s+\w+", question, re.I)
     if intent == "aggregate" and count:
         omitted = re.search(r"\b(?:excluding|except(?: for)?|other than)\s+([^?,.]+)", question, re.I)
         concurrent = bool(re.search(r"\b(?:simultaneously|concurrently|at the same time)\b", question, re.I))
@@ -203,8 +245,14 @@ def arithmetic_spec(question: str, *, intent: str, subqueries: Sequence[str] = (
             return ArithmeticSpec(
                 "count", counted=count[1], groups=2 if both else 0,
                 container=both[1] if both else "",
-                excluded=omitted[1] if omitted else "", concurrent=concurrent,
+                excluded=omitted[1] if omitted else "", concurrent=concurrent, period=period,
             )
+        if extended and not re.match(
+            r"(?:days?|weeks?|months?|years?|hours?|minutes?)\b|times?\b", count[1].strip(), re.I,
+        ):
+            # Count the distinct entities the extraction enumerates, including
+            # inventories that are not split into explicit containers.
+            return ArithmeticSpec("count", counted=count[1], period=period)
     return None
 
 
@@ -306,6 +354,19 @@ def arithmetic_binding_messages(
     ]
 
 
+def _number_present(quote: str, amount: str) -> bool:
+    """The amount appears in the quote, as digits or as its word form."""
+    if re.search(rf"(?<![\w.]){re.escape(amount)}(?![\w.])", quote):
+        return True
+    value = _number(amount)
+    if value is None:
+        return False
+    return any(
+        re.search(rf"\b{word}\b", quote, re.I)
+        for word, number in _NUMBERS.items() if Decimal(number) == value
+    ) or (value == 1 and re.search(r"\b(?:a|an|one)\b", quote, re.I))
+
+
 def _number(value: str) -> Decimal | None:
     if value.casefold() in _NUMBERS:
         return Decimal(_NUMBERS[value.casefold()])
@@ -323,6 +384,16 @@ def _bound_number(quote: str, amount: str, item: str) -> bool:
     # Require the count to modify the named item, rather than an unrelated
     # quantity such as the capacity of an aquarium.
     return bool(re.search(rf"(?<![\w.\-]){re.escape(amount)}\s+{re.escape(item)}(?!\w)", quote))
+
+
+def _within_period(spec: ArithmeticSpec, source: Evidence) -> bool:
+    if spec.period is None:
+        return True
+    start, end = spec.period
+    try:
+        return start <= source.recorded_at <= end
+    except TypeError:
+        return False
 
 
 def _bound_money(
@@ -370,8 +441,15 @@ def _read_operand(
     broad_label = set(re.findall(_WORDS, item.casefold())) & _BROAD_LABELS
     if (
         source is None or source.role not in _FIRSTHAND or quote not in source.text
-        or item not in quote or not (label or broad_label) or _UNCERTAIN.search(quote)
+        or not (label or broad_label) or _UNCERTAIN.search(quote)
     ):
+        return None
+    literal = item in quote
+    if spec.operation not in {"count", "sum_all"} and not literal:
+        return None
+    if spec.operation in {"count", "sum_all"} and not literal and not (label & _terms(quote)):
+        return None
+    if not _within_period(spec, source):
         return None
     amount = row["amount"]
     if spec.operation == "count":
@@ -380,47 +458,73 @@ def _read_operand(
         if containers & {"tank", "aquarium"}:
             containers |= {"tank", "aquarium"}
         if (
-            slot is not None or (group is not None) != bool(spec.groups)
+            (group is not None) != bool(spec.groups)
             or (group and (group not in source.text or not (_terms(group) & containers)))
             or re.search(r"[0-9;]|\band\b", item, re.I)
             or _PLAN.search(quote)
             or (spec.excluded and _terms(spec.excluded) <= _terms(item + " " + quote))
             or (spec.concurrent and not _ONGOING.search(quote))
-            or (not spec.groups and category and not (category & _terms(quote)))
+            or (not spec.groups and category and not (
+                category & _terms(quote) or (not literal and label & _terms(quote))
+            ))
         ):
             return None
+        singular = re.search(
+            rf"\b(?:a|an|my)\s+(?:[\w-]+\s+){{0,3}}{re.escape(item)}(?!\w)", quote, re.I,
+        )
+        named_single = (
+            not spec.groups and re.search(r"\b(?:a|an|one) (?:[\w-]+ ){0,2}(?:project|task|event|item)\b", quote, re.I)
+        )
         if amount is None:
-            singular = re.search(rf"\b(?:a|an|my)\s+(?:\w+\s+)?{re.escape(item)}(?!\w)", quote, re.I)
-            named_single = (
-                not spec.groups and re.search(r"\b(?:a|an|one) (?:\w+ )?(?:project|task|event|item)\b", quote, re.I)
-            )
-            value = Decimal(1) if singular or named_single else None
-        else:
+            value = Decimal(1) if (not spec.groups or singular or named_single) else None
+        elif literal:
             value = _number(amount) if _bound_number(quote, amount, item) else None
+            if value is None and not spec.groups and _number(amount) == 1 and (singular or named_single):
+                # The model marks a single enumerated entity as 1 even when the
+                # quote says "a small 1-gallon tank" rather than a bare "1".
+                value = Decimal(1)
+        else:
+            value = _number(amount) if _number_present(quote, amount) else None
+            if value is None and not spec.groups and _number(amount) == 1:
+                value = Decimal(1)
         if value is None or value != value.to_integral_value():
             return None
         unit = "count"
     else:
-        if type(slot) is not int or not 0 <= slot < len(spec.items) or group is not None or amount is None:
-            return None
-        # An occurrence of a broad label (such as "products") in the quote
-        # can be grounded by the more specific topic in that same user turn.
-        topic = _terms(re.split(r"\b(?:from|to|at|for|during)\b", spec.items[slot], maxsplit=1)[0])
-        topic = topic or _terms(spec.items[slot])
-        other_topics = set().union(*(_terms(name) for index, name in enumerate(spec.items) if index != slot))
-        topic = topic - other_topics or topic
-        broad_label &= set(re.findall(_WORDS, spec.items[slot].casefold()))
+        if spec.operation == "sum_all":
+            if group is not None or amount is None:
+                return None
+            # An occurrence is in scope when the quoted turn or its session
+            # names the requested subject. Repeated occurrences all count.
+            topic = _terms(spec.items[0])
+            session_terms = set().union(*(
+                _terms(turn.text) for turn in sources.values() if turn.session_id == source.session_id
+            ))
+            if not (topic & label or topic & _terms(source.text) or topic & session_terms):
+                return None
+        else:
+            if type(slot) is not int or not 0 <= slot < len(spec.items) or group is not None or amount is None:
+                return None
+            # An occurrence of a broad label (such as "products") in the quote
+            # can be grounded by the more specific topic in that same user turn.
+            topic = _terms(re.split(r"\b(?:from|to|at|for|during)\b", spec.items[slot], maxsplit=1)[0])
+            topic = topic or _terms(spec.items[slot])
+            other_topics = set().union(*(_terms(name) for index, name in enumerate(spec.items) if index != slot))
+            topic = topic - other_topics or topic
+            broad_label &= set(re.findall(_WORDS, spec.items[slot].casefold()))
+            if not (topic & label or (broad_label and topic & _terms(source.text))):
+                return None
         if (
-            not (topic & label or (broad_label and topic & _terms(source.text)))
-            or not _COST.search(quote) or re.search(r"[.!?]\s|;", quote)
-            or (spec.operation == "sum" and _PLAN.search(quote))
+            not _COST.search(quote) or re.search(r"[.!?]\s|;", quote)
+            or (spec.operation in {"sum", "sum_all"} and _PLAN.search(quote))
         ):
             return None
         matches = list(_MONEY.finditer(quote))
-        if (
-            len(matches) != 1 or matches[0][0] != amount
-            or not _bound_money(source.text, quote, item, matches[0], actual=spec.operation == "sum",
-                                allow_attributive_price=allow_attributive_price)
+        if len(matches) != 1 or matches[0][0] != amount:
+            return None
+        if literal and not _bound_money(
+            source.text, quote, item, matches[0], actual=spec.operation in {"sum", "sum_all"},
+            allow_attributive_price=allow_attributive_price,
         ):
             return None
         money = matches[0]
@@ -470,6 +574,16 @@ def _render_money(value: str, unit: str) -> str:
 _PREAPPROVAL = re.compile(r"\bpre[- ]approval\b", re.I)
 _TRAVEL_MODES = frozenset({"train", "taxi", "bus", "tram", "subway", "shuttle", "cab"})
 _TRAVEL_ROUTE = re.compile(r"\bfrom\b.+\bto\b.+$", re.I)
+
+
+def describe_verified_amounts(result: ArithmeticResult) -> str:
+    descriptions = []
+    for operand in result.operands:
+        amount = operand.value if operand.unit == "count" else _render_money(operand.value, operand.unit)
+        if operand.approximate:
+            amount = f"about {amount}"
+        descriptions.append(f"{operand.item} ({amount})")
+    return ", ".join(descriptions)
 
 
 def _special_amount(quote: str, item: str, money: re.Match[str]) -> str | None:
@@ -547,7 +661,9 @@ def _binding_operand(
 
 
 def _check_arithmetic_plan(spec: ArithmeticSpec, question: str) -> None:
-    if spec.operation not in {"count", "sum", "difference"} or any(item not in question for item in spec.items):
+    if spec.operation not in {"count", "sum", "sum_all", "difference"} or any(
+        item not in question for item in spec.items
+    ):
         raise ValueError("Invalid calculation plan for this question")
 
 
@@ -585,6 +701,107 @@ def evaluate_bound_arithmetic(
     return _arithmetic_outcome(spec, question, sources, candidates, gaps, bound=True)
 
 
+def _retry_price_in_scope(spec: ArithmeticSpec, question: str, slot: int, operand: ArithmeticOperand) -> bool:
+    quote = operand.quote.strip()
+    leading = re.match(r"\s*(?:for|during|on|at|in|after|before)\s+([^,]+),", question, re.I)
+    modifier = re.search(r"\b(?:at|during|in|on|for)\s+(.+)$", spec.items[slot], re.I)
+    if any(_terms(match[1]) - _terms(quote) for match in (leading, modifier) if match):
+        return False
+    money = _MONEY.search(quote)
+    if re.search(r"\b(?:was|were|did|paid|spent)\b", question, re.I) and (
+        _PLAN.search(quote[:money.start()]) or re.search(r"\b(?:tomorrow|next (?:week|month|year))\b", quote, re.I)
+    ):
+        return False
+    if not (spec.operation == "sum" or re.search(r"\b(?:did (?:I|we) (?:pay|spend)|(?:I|we) (?:paid|spent))\b",
+                                                question, re.I)):
+        return True
+    # A price in the user's turn may be a quote, a saving, or another
+    # person's expense. Require the amount to be the user's transaction.
+    if re.search(r"n['’]t\b|\b(?:not|never|refund\w*|sav(?:e[ds]?|ing[s]?)|discount\w*|rebate\w*)\b", quote, re.I):
+        return False
+    amount = re.escape(money[0])
+    amount = rf"(?:(?:about|around|roughly|approximately)\s+)?{amount}"
+    subject = "we" if re.search(r"\bwe\b", question, re.I) else "i"
+    actor = rf"^(?:(?:by the way|yesterday|today),?\s+)?{subject}(?:['’]ve| have)?\s+(?:(?:just|recently|also|actually)\s+)*"
+    direct = rf"(?:paid|spent|invested)\s+(?:a total of\s+)?{amount}"
+    item = re.escape(operand.item)
+    purchase = r"(?:bought|purchased|treated (?:myself|ourselves) to)\s+"
+    item_price = rf"(?:[\w'-]+\s+){{0,5}}{item}\s*(?:for|,?\s*which cost(?:ed|s)?(?: (?:me|us))?)\s+{amount}"
+    sticker_price = rf"(?:(?:a|an|the|some)\s+)?{amount}\s+{item}(?!\w)"
+    return bool(re.match(rf"{actor}(?:{direct}|{purchase}(?:{item_price}|{sticker_price}))", quote, re.I))
+
+
+def arithmetic_binding_retry(
+    spec: ArithmeticSpec, question: str, evidence: Sequence[Evidence], baseline_result: ArithmeticResult,
+) -> tuple[list[dict[str, str]], Callable[[str], ArithmeticResult | None]] | None:
+    """Offer one span-selection attempt for an incomplete, closed-scope calculation."""
+    if baseline_result.status == "complete" or baseline_result.operation != spec.operation:
+        return None
+    if any(gap.startswith(("Conflicting values", "One quoted amount was assigned"))
+           for gap in baseline_result.gaps):
+        return None
+
+    mentions = _binding_mentions(spec, evidence)
+    if spec.operation == "count" and spec.groups and spec.counted:
+        # A closed list may also contain other kinds of things. Count only
+        # inventories whose item names explicitly end in the requested kind.
+        kind = re.escape(spec.counted.strip().lower().removesuffix("s"))
+        if any(not re.search(rf"\b{kind}s?$", mention.item, re.I)
+               or re.search(r"[,;/]|\b(?:and|or)\b", mention.item, re.I)
+               for mention in mentions.values()):
+            return None
+        possible = [{"mention_id": identifier, "slot": None} for identifier in mentions]
+    elif spec.operation in {"sum", "difference"} and spec.items:
+        sources = {entry.id: entry for entry in evidence}
+        possible = [
+            {"mention_id": identifier, "slot": slot}
+            for identifier, mention in mentions.items() for slot in range(len(spec.items))
+            if (operand := _binding_operand(spec, sources, mention, slot)[0]) is not None
+            and _retry_price_in_scope(spec, question, slot, operand)
+        ]
+    else:
+        return None
+    # Verify all viable assignments together. A model selecting one of two
+    # conflicting prices, or just the smaller of two inventories, cannot
+    # resolve that conflict from these bindings.
+    if not possible or len(possible) > 24:
+        return None
+    expected = evaluate_bound_arithmetic(spec, question, evidence, {"bindings": possible})
+    if expected.status != "complete" or expected.gaps:
+        return None
+
+    def operand_key(item: ArithmeticOperand):
+        if spec.items:
+            return item.slot
+        return (_terms(item.group or ""), _terms(item.item))
+
+    def supports_previous(result: ArithmeticResult, previous: Sequence[ArithmeticOperand]) -> bool:
+        updated = {operand_key(item): item for item in result.operands}
+        for original in previous:
+            current = updated.get(operand_key(original))
+            if (current is None or (current.value, current.unit) != (original.value, original.unit)
+                    or (original.approximate and not current.approximate)):
+                return False
+        return True
+
+    if not supports_previous(expected, baseline_result.operands):
+        return None
+
+    def parse(text: str) -> ArithmeticResult | None:
+        try:
+            payload = json.loads(text)
+            result = evaluate_bound_arithmetic(spec, question, evidence, payload)
+        except ValueError:
+            return None
+        if (result.status == "complete" and result.evidence_ids and not result.gaps
+                and all(binding in possible for binding in payload["bindings"])
+                and supports_previous(result, expected.operands)):
+            return result
+        return None
+
+    return arithmetic_binding_messages(spec, question, evidence), parse
+
+
 def evaluate_arithmetic(
     spec: ArithmeticSpec, question: str, evidence: Sequence[Evidence], payload: dict,
 ) -> ArithmeticResult:
@@ -598,27 +815,96 @@ def evaluate_arithmetic(
     candidates = defaultdict(list)
     gaps = []
     fields = {"source_id", "quote", "item", "amount", "slot", "group"}
-    for row in payload["operands"]:
+    for raw in payload["operands"]:
+        # Model output may omit optional keys or type an amount as a number.
+        # Normalize the known fields and skip a malformed row instead of
+        # discarding the whole extraction; every accepted quote and amount is
+        # still checked against the original turn.
+        if not isinstance(raw, dict):
+            gaps.append("Rejected malformed operand.")
+            continue
+        row = {key: raw.get(key) for key in fields}
+        if isinstance(row["amount"], (int, float)) and not isinstance(row["amount"], bool):
+            row["amount"] = str(row["amount"])
+        if isinstance(row["slot"], str) and row["slot"].lstrip("-").isdigit():
+            row["slot"] = int(row["slot"])
         if (
-            not isinstance(row, dict) or set(row) != fields
-            or any(not isinstance(row[key], str) or not row[key] or "\0" in row[key]
-                   for key in ("source_id", "quote", "item"))
+            any(not isinstance(row[key], str) or not row[key] or "\0" in row[key]
+                for key in ("source_id", "quote", "item"))
             or len(row["quote"]) > 400
             or any(row[key] is not None and not isinstance(row[key], str) for key in ("amount", "group"))
             or (row["group"] is not None and (not row["group"].strip() or len(row["group"]) > 120))
             or (row["slot"] is not None and type(row["slot"]) is not int)
         ):
-            raise ValueError("Invalid calculation operand fields")
+            gaps.append("Rejected malformed operand.")
+            continue
+        source = sources.get(row["source_id"])
+        if spec.operation == "count" and not spec.groups and source is not None and not _within_period(spec, source):
+            # An explicitly out-of-window turn is outside the count's scope.
+            continue
         operand = _read_operand(spec, sources, row)
         if operand is None:
             gaps.append(f"Rejected unsupported operand {row['item']!r} from {row['source_id']!r}.")
             continue
-        key = operand.slot if spec.items else (_terms(operand.group or ""), _terms(operand.item))
+        if spec.operation == "sum_all":
+            key = (operand.source_id, operand.quote, operand.value)
+        elif spec.items:
+            key = operand.slot
+        elif spec.groups:
+            key = (_terms(operand.group or ""), _terms(operand.item))
+        else:
+            # Distinct entities may carry the same generic label ("tank").
+            # Deduplicate per session so two tanks in two sessions count twice
+            # while repeated mentions in one session count once.
+            key = (sources[operand.source_id].session_id, _terms(operand.item))
         candidates[key].append(operand)
     return _arithmetic_outcome(spec, question, sources, candidates, gaps)
 
 
+def _count_overlap(spec: ArithmeticSpec, operands: Sequence[ArithmeticOperand]) -> str | None:
+    labels = [_terms(operand.item) for operand in operands]
+    category = _terms(spec.counted)
+    for index, (label, operand) in enumerate(zip(labels, operands)):
+        if operand.value == "1" or not label:
+            continue
+        others = labels[:index] + labels[index + 1:]
+        if label in others:
+            return "Repeated counts for the same item may be overlapping snapshots."
+        if label <= category and others:
+            return "A category count may overlap the detailed entries."
+    return None
+
+
 def _arithmetic_outcome(spec, question, sources, candidates, gaps, *, bound=False):
+    if spec.operation == "sum_all":
+        picked = tuple(next(iter(group)) for group in candidates.values())
+        units = {item.unit for item in picked}
+        if not picked:
+            return ArithmeticResult(
+                "sum_all", "insufficient", None, None,
+                "I cannot determine the requested total from the available evidence.",
+                (), (), tuple(gaps),
+            )
+        if len(units) != 1:
+            note = "The supported amounts use different currencies."
+            ids = tuple(dict.fromkeys(item.source_id for item in picked))
+            return ArithmeticResult("sum_all", "insufficient", None, None, note, ids, picked, tuple([*gaps, note]))
+        numbers = [Decimal(item.value) for item in picked]
+        with localcontext() as context:
+            context.prec = 64
+            value = _decimal_text(sum(numbers))
+        unit = next(iter(units))
+        display = _render_money(value, unit)
+        if any(item.approximate for item in picked):
+            display = "about " + display
+        descriptions = ", ".join(
+            f"{item.item} ({_render_money(item.value, item.unit)})" for item in picked
+        )
+        return ArithmeticResult(
+            "sum_all", "complete", value, unit,
+            f"Total: {display}. Included: {descriptions}.",
+            tuple(dict.fromkeys(item.source_id for item in picked)), picked, tuple(gaps),
+        )
     if spec.items:
         positions = defaultdict(set)
         for slot, group in candidates.items():
@@ -653,10 +939,23 @@ def _arithmetic_outcome(spec, question, sources, candidates, gaps, *, bound=Fals
                     items[:] = [item for item in items if item not in generic]
                     gaps.append("Excluded an inventory subtotal that could overlap its details.")
         picked = tuple(item for items in grouped.values() for item in items)
-        complete = bool(
-            spec.groups and len(grouped) == spec.groups
-            and all(_inventory_support(items[0].group, items, sources) for items in grouped.values())
-        )
+        if spec.groups:
+            complete = bool(
+                len(grouped) == spec.groups
+                and all(_inventory_support(items[0].group, items, sources) for items in grouped.values())
+            )
+        else:
+            if not (spec.excluded or spec.concurrent):
+                overlap = _count_overlap(spec, picked)
+                if overlap:
+                    gaps.append(overlap)
+                if gaps:
+                    return ArithmeticResult(
+                        "count", "insufficient", None, None,
+                        "The available operands do not establish a single non-overlapping count.",
+                        (), picked, tuple(dict.fromkeys(gaps)),
+                    )
+            complete = bool(picked) and not (spec.excluded or spec.concurrent)
         if not complete:
             gaps.append("The supplied records do not establish a complete count for the requested scope.")
         if spec.groups and len(grouped) > spec.groups:

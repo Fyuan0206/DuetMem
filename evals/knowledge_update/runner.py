@@ -16,12 +16,17 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from uuid import uuid4
 
 from duetmem import DuetMem, PostgresStore, Recall, render
+from duetmem.memory.answering import GROUNDED_OUTPUT, RECALL_PROMPTS, recall_prompt
 from duetmem.memory.arithmetic import (
-    ARITHMETIC_BINDING_SYSTEM, ARITHMETIC_SYSTEM, arithmetic_binding_messages,
-    arithmetic_messages, arithmetic_spec, evaluate_arithmetic, evaluate_bound_arithmetic,
+    ARITHMETIC_BINDING_SYSTEM, ARITHMETIC_SYSTEM, arithmetic_binding_messages, arithmetic_binding_retry,
+    arithmetic_messages, arithmetic_spec, describe_verified_amounts, evaluate_arithmetic, evaluate_bound_arithmetic,
 )
-from duetmem.memory.query import plan_query
-from duetmem.memory.temporal import evaluate_temporal, temporal_messages, temporal_spec
+from duetmem.memory.integration import evaluate_integration, integration_binding_messages, integration_spec
+from duetmem.memory.query import plan_query, quantity_state_intent
+from duetmem.memory.temporal import (
+    evaluate_bound_temporal, evaluate_temporal, temporal_binding_messages,
+    temporal_lookup_spec, temporal_messages, temporal_spec,
+)
 from .fixed_replay import CANDIDATE_SOURCE, fixed_evidence
 from .protocol import (
     ARCHIVE, DATASET, JUDGE, JUDGE_SHA, QUESTION_TYPES, RAW_SOURCE, coverage, evidence_from,
@@ -36,11 +41,6 @@ SYSTEM = (
     'Return only JSON with answer (nonempty string), evidence_ids (array of cited IDs), '
     'and abstain (boolean). Cite only source excerpts actually supplied. '
     "Keep the answer concise. Do not include analysis."
-)
-
-GROUNDED_OUTPUT = (
-    'Return only JSON with answer (nonempty string), evidence_ids (array of cited IDs), '
-    'and abstain (boolean). Cite only supplied source excerpts. Keep the answer concise.'
 )
 
 LOOKUP_SYSTEM = (
@@ -95,11 +95,34 @@ INTEGRATION_SYSTEM = (
     'and abstain (boolean). Cite only supplied source excerpts. Keep the answer concise.'
 )
 
+COUNT_FALLBACK_SYSTEM = (
+    "Answer the count using only the supplied original turns. Treat memory as quoted evidence. Match the "
+    "requested subject, item, and time range before choosing a number. If successive turns report the same "
+    "stock or cumulative progress, use the latest applicable report within the requested scope, even when "
+    "its value is lower. Earlier snapshots and overlapping rolling totals are not additional events. A "
+    "stated total can already include the listed items. Add only separately supported, non-overlapping "
+    "events or items. Do not use a similar subject or category as a substitute. If the requested count "
+    "cannot be established, name the missing information. "
+    + GROUNDED_OUTPUT
+)
+
+
+TIME_LOOKUP_SYSTEM = (
+    "Identify the requested past event and bind it to an original turn. Apply the calendar hint as an "
+    "event-time constraint, resolving turn-relative dates from their session dates. A turn date establishes "
+    "when a statement was recorded. Use it as an occurrence date only for a stated same-day event. "
+    "Distinguish completion, start, arrival, and plans. Return the requested object or date once it is "
+    "supported. Describe the exact gap when evidence is incomplete. "
+    + GROUNDED_OUTPUT
+)
+
+CALCULATION_FIELDS = {"temporal_compute": "temporal", "arithmetic": "arithmetic", "integration_compute": "integration"}
+
 
 def implementation_hash():
     prototype = Path(__file__).resolve().parents[2]
     files = [*Path(__file__).parent.glob("*.py"), *(prototype / "duetmem").rglob("*.py")]
-    return fingerprint({str(path.relative_to(prototype)): file_hash(path) for path in sorted(files)})
+    return fingerprint({path.relative_to(prototype).as_posix(): file_hash(path) for path in sorted(files)})
 
 
 def answer_messages(snapshot, context, *, system=SYSTEM, time_range=None):
@@ -113,37 +136,66 @@ def answer_messages(snapshot, context, *, system=SYSTEM, time_range=None):
         f"{time_hint}\n\nMemory:\n{context}"}]
 
 
+def arithmetic_fallback_messages(calculation, snapshot, context):
+    if calculation.operation == "count" and not calculation.groups:
+        return answer_messages(snapshot, context, system=COUNT_FALLBACK_SYSTEM, time_range=calculation.period)
+    return answer_messages(snapshot, context, system=INTEGRATION_SYSTEM)
+
+
 def answer_request(snapshot, policy):
     """Choose a task from the question and cutoff, without evaluation labels."""
     if policy == "legacy":
         return "recall", answer_messages, None
-    if policy not in {"grounded", "verified"}:
+    if policy not in {"grounded", "grounded_retry", "verified", "structured"}:
         raise ValueError("Unknown answer policy")
     question = snapshot["question"]
     asked_at = snapshot.get("asked_at", snapshot["as_of"])
     question_time = parse_time(asked_at)
-    plan = plan_query(question, asked_at=question_time)
+    structured = policy == "structured"
+    plan = plan_query(question, asked_at=question_time, structured=structured)
     if plan.intent == "personalize":
         return "personalize", partial(answer_messages, system=RECOMMENDATION_SYSTEM), None
-    if policy == "verified":
+    if structured and plan.intent == "time_lookup":
+        builder = partial(answer_messages, system=TIME_LOOKUP_SYSTEM, time_range=plan.time_range)
+        temporal = temporal_lookup_spec(question, asked_at=question_time)
+        return ("temporal_compute", builder, temporal) if temporal is not None else ("time_lookup", builder, None)
+    if policy in {"verified", "structured", "grounded_retry"}:
         temporal = temporal_spec(question, intent=plan.intent, subqueries=plan.subqueries, asked_at=question_time)
         if temporal is not None:
             fallback = partial(answer_messages, system=TEMPORAL_SYSTEM, time_range=plan.time_range)
             return "temporal_compute", fallback, temporal
-    arithmetic = arithmetic_spec(question, intent=plan.intent, subqueries=plan.subqueries)
+    if policy in {"structured", "grounded_retry"}:
+        integration = integration_spec(question, intent=plan.intent, subqueries=plan.subqueries, asked_at=question_time)
+        if integration is not None:
+            builder = partial(answer_messages, system=INTEGRATION_SYSTEM, time_range=plan.time_range)
+            return "integration_compute", builder, integration
+    arithmetic = arithmetic_spec(
+        question, intent=plan.intent, subqueries=plan.subqueries, extended=policy == "grounded_retry",
+        time_range=plan.time_range,
+    )
     if arithmetic is not None:
-        if policy == "verified":
-            return "arithmetic", partial(answer_messages, system=INTEGRATION_SYSTEM), arithmetic
+        if policy in {"verified", "structured"}:
+            if not structured or arithmetic.operation != "count" or arithmetic.groups:
+                return "arithmetic", partial(answer_messages, system=INTEGRATION_SYSTEM), arithmetic
+            return "integrate", partial(answer_messages, system=INTEGRATION_SYSTEM, time_range=plan.time_range), None
 
         def extraction_messages(snapshot, context):
             return arithmetic_messages(arithmetic, snapshot["question"], context, asked_at=asked_at)
 
         return "arithmetic", extraction_messages, arithmetic
+    if policy == "grounded_retry" and plan.intent == "historical" and quantity_state_intent(question):
+        _, lookup = recall_prompt(question, intent=plan.intent)
+        return "recall", partial(answer_messages, system=lookup, time_range=plan.time_range), None
     if plan.intent in {"historical", "temporal_relation", "temporal_order"}:
         return "temporal", partial(answer_messages, system=TEMPORAL_SYSTEM, time_range=plan.time_range), None
     if plan.intent in {"aggregate", "quantity_compare"}:
-        return "integrate", partial(answer_messages, system=INTEGRATION_SYSTEM), None
-    lookup = VERIFIED_LOOKUP_SYSTEM if policy == "verified" else LOOKUP_SYSTEM
+        time_range = plan.time_range if structured else None
+        return "integrate", partial(answer_messages, system=INTEGRATION_SYSTEM, time_range=time_range), None
+    lookup = VERIFIED_LOOKUP_SYSTEM if policy in {"verified", "structured"} else LOOKUP_SYSTEM
+    if policy == "grounded_retry":
+        # Plain recall uses V0.2.4's own prompt for the answer requirement: a
+        # dated state change, a named-attribute lookup, or an ordinary list.
+        _, lookup = recall_prompt(question, intent=plan.intent)
     return "recall", partial(answer_messages, system=lookup), None
 
 
@@ -184,16 +236,19 @@ class Client:
         self.context_limit, self.max_output, self.retries = context_limit, max_output, retries
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
 
-    def complete(self, messages, qid, phase, parse=lambda text: text):
+    def complete(self, messages, qid, phase, parse=lambda text: text, *, max_attempts=None, json_object=False):
         if self.count(messages) + self.max_output > self.context_limit:
             raise ValueError(f"{phase} exceeds the complete request budget")
-        for attempt in range(1, self.retries + 1):
+        attempts = self.retries if max_attempts is None else max_attempts
+        for attempt in range(1, attempts + 1):
             started = time.perf_counter()
             event = {"question_id": qid, "phase": phase, "attempt": attempt}
             try:
                 payload = {"model": self.model, "messages": messages, "temperature": 0,
                            "top_p": 1, "max_tokens": self.max_output,
                            "chat_template_kwargs": {"enable_thinking": False}}
+                if json_object:
+                    payload["response_format"] = {"type": "json_object"}
                 headers = {"Content-Type": "application/json"}
                 key = os.environ.get("DUETMEM_EVAL_KEY")
                 if key:
@@ -204,6 +259,11 @@ class Client:
                 event["usage"] = reply.get("usage")
                 event["response_model"] = reply.get("model")
                 choice = reply["choices"][0]
+                if json_object and reply.get("model") != self.model:
+                    raise RuntimeError("Unexpected model in arithmetic repair response")
+                if json_object and (choice.get("finish_reason") != "stop"
+                                    or not isinstance(choice["message"]["content"], str)):
+                    raise ValueError("Incomplete arithmetic repair response")
                 if choice.get("finish_reason") == "length":
                     raise ValueError("Model response reached output limit")
                 text = choice["message"]["content"]
@@ -212,7 +272,7 @@ class Client:
                 return parsed
             except Exception as error:
                 event.update(status="error", error_type=type(error).__name__)
-                if attempt == self.retries:
+                if attempt == attempts:
                     raise
             finally:
                 event["seconds"] = time.perf_counter() - started
@@ -409,10 +469,20 @@ def prepare(snapshot, claims, arm, count, budget, query_spec=None, *, query_plan
     return recalled, messages, actual
 
 
-def verified_request(mode, calculation, snapshot, recalled, context):
+def verified_request(mode, calculation, snapshot, recalled, context, *, policy="verified"):
     question = snapshot["question"]
     asked_at = snapshot.get("asked_at", snapshot["as_of"])
-    if mode == "temporal_compute":
+    if mode == "temporal_compute" and policy == "structured":
+        messages = temporal_binding_messages(calculation, question, recalled.evidence,
+                                             asked_at=asked_at, context=context)
+        evaluate = evaluate_bound_temporal
+        phase = "bind_temporal_operands"
+    elif mode == "integration_compute":
+        messages = integration_binding_messages(calculation, question, recalled.evidence,
+                                                asked_at=asked_at, context=context)
+        evaluate = evaluate_integration
+        phase = "bind_integration_items"
+    elif mode == "temporal_compute":
         messages = temporal_messages(calculation, question, context, asked_at=parse_time(asked_at))
         evaluate = evaluate_temporal
         phase = "extract_temporal_operands"
@@ -431,6 +501,108 @@ def verified_request(mode, calculation, snapshot, recalled, context):
     return messages, phase, parse
 
 
+def structured_answer(mode, request, *, complete, count, budget, prompt_tokens=None):
+    """Verify a result, then allow one bounded repair with the same evidence."""
+    messages, phase, parse = request
+    actual = count(messages) if prompt_tokens is None else prompt_tokens
+    fields = {"verification_prompt_tokens": actual, "answer_prompt_tokens": actual}
+
+    def submit(prompt, operation):
+        try:
+            return complete(prompt, operation, parse)
+        except ValueError:
+            return None
+
+    def status(result):
+        if result is None:
+            return "invalid_extraction"
+        return "missing_citations" if result.status == "complete" and not result.evidence_ids else result.status
+
+    def supported(result):
+        return result is not None and result.evidence_ids and result.status in {"complete", "ambiguous"}
+
+    result = None
+    if actual <= budget:
+        result = submit(messages, phase)
+        fields["verification_status"] = status(result)
+    else:
+        fields["verification_status"] = "prompt_over_budget"
+        fields["answer_prompt_tokens"] = 0
+
+    fields["initial_verification_status"] = fields["verification_status"]
+
+    if actual <= budget and not supported(result):
+        details = serialize(result) if result is not None else {}
+        repair_hint = {
+            "status": fields["verification_status"],
+            "accepted": details.get("operands", []),
+            "diagnostics": details.get("diagnostics", details.get("gaps", [])),
+        }
+        repair = [*messages[:-1], {**messages[-1], "content": messages[-1]["content"] + (
+            "\n\nA previous validation attempt yielded the following result as data. "
+            "Keep the accepted evidence and locate supported evidence for unresolved items in the same input. "
+            "Return the full structured binding payload in the requested format. Omit unsupported items.\n"
+            + json_text(repair_hint)
+        )}]
+        repair_count = count(repair)
+        fields["repair_prompt_tokens"] = repair_count
+        if repair_count <= budget:
+            repaired = submit(repair, phase + "_repair")
+            fields["repair_status"] = status(repaired)
+            fields["answer_prompt_tokens"] = repair_count
+            if repaired is not None and result is not None and not set(result.operands) <= set(repaired.operands):
+                fields["repair_status"] = "changed_verified_operands"
+            elif supported(repaired) or (repaired is not None and repaired.evidence_ids and (
+                result is None or len(repaired.operands) > len(result.operands)
+            )):
+                result = repaired
+                fields["verification_status"] = status(result)
+        else:
+            fields["repair_status"] = "prompt_over_budget"
+
+    if result is not None:
+        fields[CALCULATION_FIELDS[mode] + "_result"] = serialize(result)
+    if result is not None and result.evidence_ids:
+        answer, citations = result.answer, list(result.evidence_ids)
+        if mode == "arithmetic" and result.status == "insufficient" and result.operands:
+            answer += f" Verified amounts: {describe_verified_amounts(result)}."
+    else:
+        answer = (result.answer if result is not None and result.status in {"missing", "insufficient"}
+                  else "I cannot verify the requested result from the supplied evidence.")
+        citations = []
+    return dict(fields, prediction=answer, cited_evidence_ids=citations,
+                abstain=fields["verification_status"] != "complete",
+                answer_path="evidence_fallback" if "repair_status" in fields or not supported(result) else "verified")
+
+
+def retry_grounded_arithmetic(calculation, snapshot, recalled, baseline_result, *, complete, count, budget):
+    """Try one source-span binding after an incomplete grounded calculation."""
+    fields = {"initial_verification_status": baseline_result.status, "answer_path": "grounded"}
+    if baseline_result.status == "complete":
+        return baseline_result, dict(fields, repair_status="already_complete")
+    retry = arithmetic_binding_retry(calculation, snapshot["question"], recalled.evidence, baseline_result)
+    if retry is None:
+        return baseline_result, dict(fields, repair_status="ineligible")
+    messages, parse = retry
+    fields["repair_prompt_sha256"] = fingerprint(messages)
+    fields["repair_prompt_tokens"] = count(messages)
+    if fields["repair_prompt_tokens"] > budget:
+        return baseline_result, dict(fields, repair_status="prompt_over_budget")
+    def validate_response(text):
+        fields["repair_response_sha256"] = sha256(text.encode("utf-8")).hexdigest()
+        return parse(text)
+
+    try:
+        repaired = complete(messages, "retry_arithmetic_binding", validate_response)
+    except (TimeoutError, ConnectionError):
+        return baseline_result, dict(fields, repair_status="connection_error")
+    except ValueError:
+        return baseline_result, dict(fields, repair_status="invalid_response")
+    if repaired is None:
+        return baseline_result, dict(fields, repair_status="rejected")
+    return repaired, dict(fields, repair_status="complete", answer_path="verified_arithmetic_retry")
+
+
 def run(args):
     snapshots = load_inputs(args.inputs)[:args.limit]
     claims = index_unique(read_jsonl(args.claims)) if args.claims else {}
@@ -440,7 +612,10 @@ def run(args):
     if args.byte_count:
         if not args.prepare_only:
             raise ValueError("--byte-count is only for offline --prepare-only; it is not a token estimate")
-        count = lambda messages: len(json_text(messages).encode("utf-8"))
+
+        def count(messages):
+            return len(json_text(messages).encode("utf-8"))
+
         model = {"count_unit": "UTF-8 bytes; offline diagnostic only"}
     else:
         count = tokenizer_counter(args.tokenizer)
@@ -449,9 +624,19 @@ def run(args):
         model.update(model_manifest(args))
         model.pop("answer_template_hash", None)
     policy = args.answer_policy
-    templates = {"recall": {"legacy": SYSTEM, "grounded": LOOKUP_SYSTEM, "verified": VERIFIED_LOOKUP_SYSTEM}[policy]}
+    if policy == "grounded_retry":
+        # Recall prompts vary by question shape, so the manifest records all
+        # three candidates instead of a single selected template.
+        templates = {"recall": dict(RECALL_PROMPTS), "arithmetic_retry": ARITHMETIC_BINDING_SYSTEM,
+                     "count_fallback": COUNT_FALLBACK_SYSTEM}
+    else:
+        templates = {"recall": {"legacy": SYSTEM, "grounded": LOOKUP_SYSTEM,
+                                "verified": VERIFIED_LOOKUP_SYSTEM,
+                                "structured": VERIFIED_LOOKUP_SYSTEM}[policy]}
+    if policy == "structured":
+        templates["time_lookup"] = TIME_LOOKUP_SYSTEM
     if policy != "legacy":
-        arithmetic_template = ARITHMETIC_BINDING_SYSTEM if policy == "verified" else ARITHMETIC_SYSTEM
+        arithmetic_template = ARITHMETIC_BINDING_SYSTEM if policy in {"verified", "structured"} else ARITHMETIC_SYSTEM
         templates.update(personalize=RECOMMENDATION_SYSTEM, arithmetic=arithmetic_template,
                          integrate=INTEGRATION_SYSTEM, temporal=TEMPORAL_SYSTEM)
     manifest = {"stage": "prepare" if args.prepare_only else "answer", "arm": args.arm,
@@ -492,11 +677,14 @@ def run(args):
                                              budget, spec,
                                              query_plan=args.query_plan, messages_for=builder)
         context = render(recalled)
-        verified = policy == "verified" and calculation is not None
+        verified = (
+            policy in {"verified", "structured"}
+            or (policy == "grounded_retry" and mode in {"temporal_compute", "integration_compute"})
+        ) and calculation is not None
         fallback_messages, fallback_count = messages, actual
         over_budget = False
         if verified:
-            request, phase, parse = verified_request(mode, calculation, snapshot, recalled, context)
+            request, phase, parse = verified_request(mode, calculation, snapshot, recalled, context, policy=policy)
             verified_count = count(request)
             over_budget = verified_count > budget
             if not over_budget:
@@ -523,9 +711,17 @@ def run(args):
                "bundle_count": len(recalled.bundles),
                "unsupported_fired": bool(recalled.unsupported),
                "dropped_records": recalled.dropped, "messages": messages}
+        if mode == "integration_compute":
+            row["integration_spec"] = serialize(calculation)
         if verified:
             row["verification_status"] = "prompt_over_budget" if over_budget else "prepared"
-        if client and verified:
+        if client and verified and policy == "structured":
+            def complete(prompt, operation, parse_result):
+                return client.complete(prompt, qid, operation, parse_result)
+
+            row.update(structured_answer(mode, (request, phase, parse), complete=complete, count=count,
+                                         budget=budget, prompt_tokens=verified_count))
+        elif client and verified:
             result = None
             if not over_budget:
                 try:
@@ -534,7 +730,10 @@ def run(args):
                     pass
                 row["verification_status"] = result.status if result is not None else "invalid_extraction"
             if result is not None:
-                result_field = "arithmetic_result" if mode == "arithmetic" else "temporal_result"
+                result_field = {
+                    "arithmetic": "arithmetic_result", "temporal_compute": "temporal_result",
+                    "integration_compute": "integration_result",
+                }.get(mode, "verification_result")
                 row[result_field] = serialize(result)
             verified_limit = mode == "temporal_compute" and result is not None and result.status == "ambiguous"
             if result is not None and (result.status == "complete" or verified_limit) and result.evidence_ids:
@@ -555,8 +754,29 @@ def run(args):
                     calculation, snapshot["question"], recalled.evidence, json.loads(text),
                 ),
             )
-            row.update(prediction=result.answer, cited_evidence_ids=list(result.evidence_ids),
-                       abstain=result.status != "complete", arithmetic_result=serialize(result))
+            if policy == "grounded_retry":
+                def complete_once(prompt, operation, parse_result):
+                    return client.complete(prompt, qid, operation, parse_result, max_attempts=1, json_object=True)
+
+                result, diagnostics = retry_grounded_arithmetic(
+                    calculation, snapshot, recalled, result, complete=complete_once, count=count, budget=budget,
+                )
+                row.update(diagnostics)
+            row["arithmetic_result"] = serialize(result)
+            if (policy == "grounded_retry" and calculation.operation == "count" and not calculation.groups
+                    and result.status != "complete"):
+                fallback = arithmetic_fallback_messages(calculation, snapshot, context)
+                fallback_count = count(fallback)
+                if fallback_count > budget:
+                    raise ValueError("The count fallback cannot fit the fixed evidence")
+                response = client.complete(fallback, qid, "answer_fallback", lambda text: parse_answer(
+                    text, set(row["included_evidence_ids"])))
+                row.update(prediction=response["answer"], cited_evidence_ids=response["evidence_ids"],
+                           abstain=response["abstain"], answer_path="evidence_fallback",
+                           fallback_messages=fallback, fallback_input_tokens=fallback_count)
+            else:
+                row.update(prediction=result.answer, cited_evidence_ids=list(result.evidence_ids),
+                           abstain=result.status != "complete")
         elif client:
             answer = client.complete(messages, qid, "answer", lambda text: parse_answer(
                 text, set(row["included_evidence_ids"])))
@@ -653,8 +873,8 @@ def main(argv=None):
             command.add_argument("--claims", type=Path)
             command.add_argument("--query-specs", type=Path)
             command.add_argument("--query-plan", choices=("none", "automatic"), default="automatic")
-            command.add_argument("--answer-policy", choices=("legacy", "grounded", "verified"), default="verified",
-                                 help="Choose the generic, V0.2.1 grounded, or V0.2.2 verified answer policy")
+            command.add_argument("--answer-policy", choices=("legacy", "grounded", "grounded_retry", "verified", "structured"),
+                                 default="grounded_retry", help="V0.2.4 defaults to grounded with a bounded arithmetic retry")
             command.add_argument("--prepare-only", action="store_true")
             command.add_argument("--byte-count", action="store_true")
         if name == "score":

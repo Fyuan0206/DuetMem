@@ -6,7 +6,7 @@ from .audit import collect_audit, export_audit, numeric_equivalent
 from .protocol import read_jsonl, write_jsonl
 
 
-QUESTION = "For my daily commute, how much more expensive was the taxi ride compared to the train fare?"
+QUESTION = "On my evening commute, how much more expensive was the taxi ride than the train fare?"
 PREDICTION = "The taxi ride was $6.00 more expensive than the train fare."
 
 

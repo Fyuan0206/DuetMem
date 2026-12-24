@@ -1,1 +1,8 @@
-evals/knowledge_update/unified_judge.py text eol=lf
+* text=auto
+*.py text eol=lf
+*.sql text eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+.env.example text eol=lf
+LICENSE text eol=lf

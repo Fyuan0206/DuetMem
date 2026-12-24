@@ -301,6 +301,14 @@ class Outcome:
 
 
 @dataclass(frozen=True)
+class EvidenceGroup:
+    """Retained candidate sources for one event or object named by the query."""
+
+    anchor: str
+    source_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Recall:
     """Working memory for one request.
 
@@ -320,3 +328,4 @@ class Recall:
     bundles: tuple[FactBundle, ...] | None = None
     raw_evidence: tuple[Evidence, ...] = ()
     unsupported: tuple[str, ...] = ()
+    evidence_groups: tuple[EvidenceGroup, ...] = ()

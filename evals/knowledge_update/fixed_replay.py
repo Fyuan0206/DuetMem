@@ -76,13 +76,16 @@ def fixed_evidence(snapshot):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, required=True)
-    parser.add_argument("--archive", type=Path, required=True, help="V0.2.1 final-results.jsonl with recall_trace")
+    parser.add_argument("--archive", type=Path, required=True, help="Archived final-results.jsonl with recall_trace")
     parser.add_argument("--output", type=Path, required=True, help="New directory for inputs, labels and manifest")
     parser.add_argument("--question-type", action="append", choices=QUESTION_TYPES)
     parser.add_argument("--cognitive-labels", type=Path, help="Offline cognitive classification JSONL")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--question-ids", type=Path, help="JSON array of explicit question IDs")
-    selection.add_argument("--answer-mode", choices=("arithmetic", "integrate", "personalize", "recall", "temporal"))
+    selection.add_argument("--answer-mode", choices=(
+        "arithmetic", "integrate", "integration_compute", "personalize", "recall",
+        "temporal", "temporal_compute", "time_lookup",
+    ))
     selection.add_argument("--operation", choices=sorted(COGNITIVE_OPERATIONS))
     args = parser.parse_args(argv)
     if bool(args.operation) != bool(args.cognitive_labels):

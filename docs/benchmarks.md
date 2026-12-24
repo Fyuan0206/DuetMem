@@ -1,32 +1,76 @@
-# LongMemEval 实验口径与结果
+# V0.2.6 benchmark guide
 
-## 历史批次
+Run `python -m tools.benchmark` from the repository root. The [shared answer path](../tools/cohort.py) uses `grounded_retry` and defaults to `--episodic-mode react`. A question can trigger a checked calculation or a review with at most one supplemental retrieval. The review reuses the answering model. These QA runs do not test execution of stored procedures.
 
-三个批次使用同一份 LongMemEval-S 答案相关会话输入，共 500 题、948 段会话。题内历史已选到相关会话。评测结果适用于这份输入，完整长历史下的检索效果需要单独测量。该输入文件的 SHA-256 为 `5a6a52e1a98f85eb70dcbd6c353ee116fe5f1c1c43dd7c63afa783b9a2f41a3e`。 [LongMemEval 数据说明](https://github.com/xiaowu0162/LongMemEval#data)
+## 1. Check the inputs offline
 
-| 题型或用量 | V0.1.0 | V0.2.0 | V0.2.1 |
+Obtain the data from [LongMemEval](https://github.com/xiaowu0162/LongMemEval) and [LoCoMo](https://github.com/snap-research/locomo). Keep the files locally. Use the **Oracle** input containing answer-relevant sessions for the LongMemEval comparison. The CLI reads the supplied history as-is.
+
+```bash
+python -m tools.benchmark validate longmemeval --data data/longmemeval_oracle.json
+python -m tools.benchmark validate locomo --data data/locomo10.json
+```
+
+| Input | Banks | Sessions | Turns | Questions |
+| --- | ---: | ---: | ---: | ---: |
+| LongMemEval-Oracle | 500 | 948 | 10,960 | 500 |
+| LoCoMo, categories 1–4 | 10 | 272 | 5,882 | 1,540 |
+
+Validation prints the file digest and counts. Historical input SHA-256 values are `5a6a52e1a98f85eb70dcbd6c353ee116fe5f1c1c43dd7c63afa783b9a2f41a3e` for Oracle and `79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4` for LoCoMo. Formatting changes can change a digest. The CLI also accepts smaller compatible inputs for diagnostics.
+
+## 2. Configure the database and inference service
+
+Install local retrieval dependencies with `python -m pip install -e ".[local]"`. Set the following variables in the shell. See [.env.example](../.env.example).
+
+| Variable | Value |
+| --- | --- |
+| `DUETMEM_EVAL_DSN` | Dedicated PostgreSQL database with pgvector. Build initializes tables. Answer uses read-only transactions. |
+| `DUETMEM_EVAL_URL` | vLLM base URL ending in `/v1`. The default is `http://127.0.0.1:8000/v1`. |
+| `DUETMEM_EVAL_MODEL` | Exact model name returned by the service, default `Qwen3.5-9B-FP8`. |
+| `DUETMEM_EVAL_KEY` | Optional bearer token supplied in the environment. |
+
+The [client](../tools/model_client.py) uses `/tokenize` for prompts and strings and `/v1/chat/completions` for structured generation. Serve a model with JSON object and JSON schema support, usage reporting and the appropriate chat template. Defaults are a 32,768-token context, 2,000 output tokens, temperature 0, top-p 1 and thinking disabled. Use `--model`, `--context-limit` and `--max-tokens` for other configurations.
+
+The CPU retrieval defaults are `BAAI/bge-small-en-v1.5` (384 dimensions) and `cross-encoder/ms-marco-MiniLM-L-6-v2`. Use `--embedder` and `--reranker` to supply local model directories. Model names can trigger downloads. Use the same embedding model for writing and reading a bank.
+
+## 3. Build and answer
+
+Start with one question per dataset. Remove `--limit 1` from **both** commands and choose fresh output directories for a full run. Each build stores original turns, then extracts records in segments of up to 3,000 characters with procedure extraction enabled. Waiting for the build to finish ensures the answer stage can check the complete bank index.
+
+```bash
+python -m tools.benchmark build longmemeval --data data/longmemeval_oracle.json --limit 1 --output runs/oracle-banks
+python -m tools.benchmark answer longmemeval --data data/longmemeval_oracle.json --limit 1 --banks runs/oracle-banks --output runs/oracle-answers
+
+python -m tools.benchmark build locomo --data data/locomo10.json --limit 1 --output runs/locomo-banks
+python -m tools.benchmark answer locomo --data data/locomo10.json --limit 1 --banks runs/locomo-banks --output runs/locomo-answers
+```
+
+- Oracle uses one bank per question and the end of the question day as its visibility cutoff. `grounded_direct_scoped_v1` handles recent values and list requests. Only the judge sees the reference.
+- LoCoMo uses a shared bank per conversation. Both speakers' statements count as firsthand observations. Original QA indices are retained, category 5 is excluded, and `grounded_direct_v1` uses source-calendar timestamps. [Adapter and lexical scoring](../tools/run_locomo.py)
+- A build writes `manifest.json` and a completed `banks.json` index. An answer run writes per-question checkpoints under `answers/`, `api-usage.jsonl`, `final-results.jsonl` and `summary.json`. These files can contain sensitive dialogue and labels. Keep them outside version control.
+- Repeat an interrupted command with `--resume`. The implementation, inputs, question selection and recorded settings must match. A saved prediction can be graded without regenerating it. Use one process per output directory.
+- Select individual questions with repeated `--question-id`. To divide answering across workers, use a complete shared build, `--split N` and a distinct `--shard 0` through `--shard N-1` and output directory for each worker. Each summary covers only that shard.
+- `--episodic-mode off` disables review, `review` limits review to existing evidence and `react` allows a supplemental lookup. `--preserve-answer` keeps the original prompt for a control. `--group-evidence` enables an experimental grouping path.
+
+## 4. Replay first-round evidence
+
+For LongMemEval, point `--archive` at a completed answer JSONL. Restrict the selection to rows with ungrouped evidence and no supplemental turns. Running the initial answer step with `--episodic-mode review` avoids supplemental turns. Replay checks the original evidence IDs, rendered context hash and citations. It still calls the model, but needs no database or local retriever.
+
+```bash
+python -m tools.benchmark replay longmemeval --data data/longmemeval_oracle.json --archive runs/oracle-answers/final-results.jsonl --limit 1 --episodic-mode review --output runs/oracle-replay
+```
+
+The stored output policy is restored when present. Older archives without that field use the direct policy. For controls on original turns alone, see [knowledge-update replay](../evals/knowledge_update/README.md).
+
+## Interpreting results
+
+`summary.json` reports fractions. Oracle uses the answering model with the [unified-v1 judge](../evals/knowledge_update/unified_judge.py). LoCoMo averages per-question token F1 and unsmoothed BLEU-1, with normalization and clipped unigram overlap. Multiply by 100 for the table below.
+
+| Historical run | Oracle accuracy after review | LoCoMo F1 | LoCoMo BLEU-1 |
 | --- | ---: | ---: | ---: |
-| 总体 | 61.80%（309/500） | 60.40%（302/500） | **68.00%（340/500）** |
-| 单会话合计 | 87.82%（137/156） | 85.26%（133/156） | 87.82%（137/156） |
-| 单会话·用户信息 | 97.14%（68/70） | 92.86%（65/70） | 88.57%（62/70） |
-| 单会话·助手信息 | 96.43%（54/56） | 94.64%（53/56） | 87.50%（49/56） |
-| 单会话·用户偏好 | 50.00%（15/30） | 50.00%（15/30） | 86.67%（26/30） |
-| 知识更新 | 73.08%（57/78） | 71.79%（56/78） | 75.64%（59/78） |
-| 时间推理 | 40.60%（54/133） | 37.59%（50/133） | 52.63%（70/133） |
-| 多会话推理 | 45.86%（61/133） | 47.37%（63/133） | 55.64%（74/133） |
-| Qwen Token 总用量 | ≥19,965,122 | 21,144,702 | 21,285,468 |
+| Qwen3.5-9B-FP8 | 71.80 | 43.18 | 37.39 |
+| Qwen3.5-27B | 82.40 | 41.86 | 35.34 |
 
-三个批次的写入、回答和 `unified-v1` 评分均使用 Qwen3.5-9B-FP8。输入可见性截止提问日末。评测上下文为 32,768 token，常规输出上限为 2,000 token，温度 0，top_p 1，关闭思考。CPU 检索用 BAAI/bge-small-en-v1.5 和 cross-encoder/ms-marco-MiniLM-L-6-v2。Token 合计包括构建、回答、裁判和有用量记录的重试。V0.1.0 有三次请求缺少用量，所以报告下限。
+The 9B run reused Oracle banks built with V0.2.1 and LoCoMo banks built with V0.2.5. The 27B run rebuilt its banks with 27B. Oracle scores include two rounds of post-hoc review of exact matches and numerical discrepancies. For 9B the raw judge score was 361/500 and the reviewed score was 359/500. The CLI reports raw grades and never applies historical corrections. New builds, model revisions, inference settings and retries may change results. Oracle contains selected evidence sessions and was used for development. Its scores do not measure retrieval over full distractor histories.
 
-- **V0.1.0 和 V0.2.0** 使用通用回答提示。V0.1.0 的三道补跑题按 32,768 token 窗口的剩余空间设置输出上限。
-- **V0.2.1** 同时启用修订的抽取、查询规划和 `grounded` 答题策略。两题在抽取截断后续跑，仅这两题的抽取输出上限提高到 8,192 token，仍受 32,768 token 窗口约束。
-
-V0.2.1 相比 V0.2.0 多答对 38 题，其中时间推理多答对 20 题，多会话推理与用户偏好各多答对 11 题，知识更新多答对 3 题。用户信息少答对 3 题，助手信息少答对 4 题。这些是整套链路的实测变化，各组件的贡献要通过固定证据对照验证。
-
-第一阶段设计采用同一输入上的两个历史对照作为参考。RAW-RAG 为 445/500，知识更新 72/78。Mem0 OSS 的知识更新为 71/78。RAW-RAG 历史成绩使用其原生检索配置。 [三组固定候选对照](../DuetMem_优化设计方案.md)
-
-## V0.2.2 固定证据复测
-
-V0.2.2 增加了固定原文回放和 `verified` 答题路径，尚无完整 500 题成绩。回放从 V0.2.1 的最终证据 ID 恢复原文及其顺序，两组使用相同的原文正文和预算。历史运行还向回答器提供结构化记忆，因此复测与历史批次分别报告。 [命令、输入格式及评分](../evals/knowledge_update/README.md#v022-fixed-evidence-replay)
-
-运行复测时，通过参数传入数据、逐题归档和模型配置。评分参考答案和证据标注在独立文件中，回答阶段只读取问题、可用原文和时间。标注覆盖用于诊断哪些原文进入提示，证据是否支持最终结论仍需逐题复核。 [回放实现](../evals/knowledge_update/fixed_replay.py) · [评分协议](../evals/knowledge_update/unified_judge.py)
+[Earlier benchmark records](benchmarks-legacy.md) · [Architecture](architecture.md) · [Back to DuetMem](../README.md)

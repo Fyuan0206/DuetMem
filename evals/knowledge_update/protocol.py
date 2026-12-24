@@ -15,13 +15,10 @@ import re
 from duetmem import Evidence, FactVersion, FactWrite
 
 
-WORKSPACE = next((parent for parent in Path(__file__).resolve().parents if (parent / "实验").is_dir()), None)
-DATASET = (WORKSPACE / "实验/datasets/LongMemEval-S/longmemeval_s.json" if WORKSPACE
-           else Path("data/longmemeval_s.json"))
-ARCHIVE = (WORKSPACE / "实验/results/RAW-RAG/longmemeval/qwen9b-20261116/final-results.jsonl" if WORKSPACE
-           else Path("data/raw-rag-results.jsonl"))
+DATASET = Path("data/longmemeval_s.json")
+ARCHIVE = Path("data/raw-rag-results.jsonl")
 JUDGE = Path(__file__).with_name("unified_judge.py")
-JUDGE_SHA = "57f16ac0ba97d1041d00fd73de3d48265f1305eea6de353394fa00ed1441be3d"
+JUDGE_SHA = "d82f326aee6ec42c75b279642f67256dd1067005c05fb5ffe6590e01cd99e203"
 FINAL_TURN_SOURCE = "archived_final_original_turns"
 RAW_SOURCE = (
     "https://github.com/Litmeb/RAW-RAG/blob/"
@@ -368,7 +365,8 @@ def metrics(rows, labels, *, cognitive_labels=None):
             policy = row.get("answer_policy")
             context = row.get("evidence_context_sha256")
             controls = row.get("answer_controls_hash")
-            if row["arm"] != "raw" or policy not in {"legacy", "grounded", "verified"} or not context or not controls:
+            if (row["arm"] != "raw" or policy not in {"legacy", "grounded", "grounded_retry", "verified", "structured"}
+                    or not context or not controls):
                 raise ValueError("Final-turn comparisons require the evidence and answer controls of a raw policy run")
             if fixed_contexts.setdefault(row["question_id"], context) != context:
                 raise ValueError("Cannot compare policies with different rendered evidence for a question")

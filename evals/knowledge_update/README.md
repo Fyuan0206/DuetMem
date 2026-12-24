@@ -1,26 +1,23 @@
 # Knowledge-update replay
 
-2026-11-20. The default remains 78 original knowledge-update questions from
-the workspace's **answer-relevant-session subset** of LongMemEval-S. It compares
-`raw`, `latest`, and `duetmem` using one frozen set of original conversation turns.
-V0.2 also accepts explicit temporal/multi-session cohorts and native candidate
-snapshots for a 2×2 candidate-source × representation replay.
-This is a new replay control, not a reproduction of RAW-RAG's historical 89% score.
+For new LongMemEval and LoCoMo runs use the [V0.2.6 benchmark guide](../../docs/benchmarks.md).
+The commands below cover controlled historical experiments. They require a local
+archive with the specified fields. Neither the datasets nor the archives are bundled.
 
+The default cohort covers 78 knowledge-update questions from LongMemEval-Oracle.
+It compares `raw`, `latest` and `duetmem` on a single frozen pool of original conversation
+turns. Temporal and multi-session cohorts and native candidate snapshots are optional.
 Run commands from the repository root with Python 3.11+ and DuetMem installed.
-`python -B` avoids generating bytecode in the source tree. Supply the benchmark
-dataset and run archives as local files. The archive-dependent test skips when
-these optional inputs are absent or inaccessible. All eight deterministic
-fixtures run with only the installed code.
+Pass `--dataset` and `--archive` to override `data/longmemeval_s.json` and
+`data/raw-rag-results.jsonl`. The archive integration test skips if either is absent.
 
 ## Offline checks
 
 ```powershell
-python -B -m unittest evals.knowledge_update.test_protocol evals.knowledge_update.test_audit evals.knowledge_update.test_fixed_replay -v
+python -B -m unittest evals.knowledge_update.test_protocol -v
 python -B -m evals.knowledge_update.fixtures
-$dataset = 'data/longmemeval_s.json'
-$archive = 'data/raw-rag-results.jsonl'
-python -B -m evals.knowledge_update freeze --dataset $dataset --archive $archive --output evals/knowledge_update/runs/frozen
+# The next two checks also require the local dataset and RAW-RAG archive.
+python -B -m evals.knowledge_update freeze --output evals/knowledge_update/runs/frozen
 python -B -m evals.knowledge_update run --inputs evals/knowledge_update/runs/frozen --arm raw --prepare-only --byte-count --limit 3 --output evals/knowledge_update/runs/raw-smoke
 ```
 
@@ -86,7 +83,7 @@ the answer arms use the shared tokenizer to enforce their precise budget.
 
 ## Answer policy and independent review
 
-`run` defaults to `--answer-policy verified` for V0.2.2. Supported temporal
+`--answer-policy verified` selects the V0.2.2 policy. Supported temporal
 questions bind event dates to original turns and compute the day difference or
 ordering in code. Supported arithmetic questions bind pre-numbered original
 spans to the requested items. The runner records verification and uses one
@@ -144,6 +141,84 @@ protocols and reports four one-factor paired contrasts. It omits diagonal contra
 that change both candidate source and representation. Historical 309/500 and 445/500
 scores must not be inserted into these newly controlled replay cells.
 
+## V0.2.4 grounded arithmetic retry
+
+`run` defaults to `--answer-policy grounded_retry`. It first executes the
+V0.2.1 grounded policy, including its original operand extraction. Only an
+incomplete arithmetic result is eligible for a second request. The program
+checks the final first-hand evidence, sends the eligible source spans within
+the remaining context budget, and accepts a complete, cited calculation
+consistent with the original operands. A failed check keeps the first result.
+Each arithmetic row records the initial status, repair status and answer path.
+Use `--answer-policy grounded` to run the control on the same frozen inputs.
+
+To measure the incremental change on the actual V0.2.1 native archive, run
+the command below with its pinned dataset, archived results and the original
+Qwen vLLM endpoint. It reuses the first answer and recovers the exact original
+turns needed by the added calculation. Only changed predictions incur a new
+unified-v1 judgement. The paired summary reports wins, losses, reused grades
+and additional model usage. Use a fresh output directory.
+
+```powershell
+python -B -m evals.knowledge_update.native_retry --dataset $dataset --archive $archive --output runs/v024-native-paired --base-url http://127.0.0.1:8002/v1
+```
+
+### Recall answer routing (2026-11-25)
+
+`grounded_retry` no longer sends every plain recall question through a single
+lookup prompt. `duetmem.memory.answering` classifies the question from its own
+wording and selects a V0.2.4-authored prompt:
+
+| Question shape | Prompt | Requirement |
+| --- | --- | --- |
+| State or version cue (`now`, `still`, `moved`, `relocated`, `same ... as`, ...) | `REVISION_RECALL` | latest applicable first-hand statement |
+| Attribute lookup (`Where/Who ...`, `name of ...`) | `ENTITY_RECALL` | complete title, name, place, date, list or link |
+| Ordinary recall, including lists, schedules and sequences | `ORDINARY_RECALL` | every supported item in the stated order |
+
+The three prompts share the grounded JSON contract. Routing reads only the
+question; it never reads evaluation labels. Earlier versions are behavior
+references only: no code is imported from `lab/V0.1.0` and no prompt text is
+reused. The `grounded` policy keeps the original lookup prompt as the control.
+The run manifest records all three recall templates because the selected
+template varies per question.
+
+### P0 routing and calculation fixes (2026-11-25)
+
+`grounded_retry` now routes numerical questions to verified calculation paths
+instead of plain recall:
+
+| Question form | Path | Check |
+| --- | --- | --- |
+| `how many ...` entity inventory (excluding time units and frequencies) | `arithmetic` `count` | distinct items per session, period-filtered when a window is named |
+| `how much ... spend/pay/earn on X` | `arithmetic` `sum_all` | every quoted amount bound to the item or its session |
+| `how long ...` / `how many days\|weeks\|months ago` / `between ... and ...` | `temporal_compute` | dates resolved against the original turns; relative holidays (Black Friday, Thanksgiving, ...) and an optional model-supplied `resolved_date` are accepted |
+| `this year/month/week`, `the past year/month/week`, named months | explicit window in the plan | operands outside the window are rejected |
+
+`tools/cohort.py` executes the `temporal_compute` / `integration_compute`
+extraction and the arithmetic extraction, then derives the answer in code. If
+the verification is incomplete or the extraction is malformed, the driver
+falls back to the grounded answer prompt instead of returning an "unknown"
+answer. Malformed arithmetic rows are skipped individually; a JSON-number
+amount, a missing optional slot/group, or an extraction-supplied slot on a
+plain count no longer discards the whole extraction.
+
+`tools/cohort.py` lives outside `duetmem/` and `evals/knowledge_update/` so it
+does not participate in `implementation_hash`.
+
+## V0.2.3 structured answering
+
+Select `--answer-policy structured` to use indexed date evidence, verified
+duration sums and counts, and one bounded repair on the same evidence. The
+result records the initial verification status, repair status and available
+operand diagnostics. For an incomplete calculation, the output carries the
+supported subtotal or specific gaps.
+
+Use the same `--inputs` directory for `grounded`, `verified` and `structured`,
+with a fresh output directory per policy. Verify the paired
+`evidence_context_sha256` before interpreting score changes. The fixed replay
+uses the original turns recorded in the archive; the full native prompt can
+also include selected facts and events.
+
 ## V0.2.2 fixed evidence replay
 
 Freeze the V0.2.1 archive's final evidence IDs against the original dataset. The
@@ -154,17 +229,14 @@ trace does not contain. Its `archived_memory_sha256` is retained for provenance.
 The new block has its own `evidence_block_sha256`.
 
 ```powershell
-$dataset = 'data/longmemeval_s.json'
-$v021Results = 'data/duetmem-v0.2.1-results.jsonl'
-$cognitiveLabels = 'data/longmemeval-cognitive.jsonl'
-python -B -m evals.knowledge_update.fixed_replay --dataset $dataset --archive $v021Results --answer-mode arithmetic --output runs/v021-arithmetic-fixed
-python -B -m evals.knowledge_update.fixed_replay --dataset $dataset --archive $v021Results --question-type temporal-reasoning --operation time_interval --cognitive-labels $cognitiveLabels --output runs/v021-interval-fixed
+# $archive points to the V0.2.1 final-results.jsonl containing recall_trace.
+python -B -m evals.knowledge_update.fixed_replay --dataset $dataset --archive $archive --answer-mode arithmetic --output runs/v021-arithmetic-fixed
+python -B -m evals.knowledge_update.fixed_replay --dataset $dataset --archive $archive --question-type temporal-reasoning --operation time_interval --cognitive-labels $cognitiveLabels --output runs/v021-interval-fixed
 ```
 
 The first command selects the eight questions answered in `arithmetic` mode by
 V0.2.1. The second uses the offline cognitive classification to select the 62
-time-interval questions. Replace the example paths with the corresponding
-local files. The V0.2.1 results must include `recall_trace`. For an explicit cohort, pass `--question-ids cohort.json`
+time-interval questions. For an explicit cohort, pass `--question-ids cohort.json`
 with a JSON array of IDs. The tool writes source and file hashes to `manifest.json`.
 Runtime inputs are in `inputs.jsonl`. Reference answers and evidence annotations
 are in `labels.jsonl`, which the answering stage does not load.
@@ -226,7 +298,7 @@ $env:DUETMEM_EVAL_URL = 'http://127.0.0.1:8000/v1'
 $env:DUETMEM_EVAL_MODEL = 'your-loaded-qwen-model'
 # Optional: DUETMEM_EVAL_KEY, supplied by your environment.
 # Set DUETMEM_EVAL_DSN to a dedicated development database before extract.
-$tokenizer = 'models/your-qwen-tokenizer'
+$tokenizer = 'E:/local-models/your-qwen-tokenizer'
 python -B -m evals.knowledge_update extract --inputs evals/knowledge_update/runs/frozen --tokenizer $tokenizer --output evals/knowledge_update/runs/extracted
 python -B -m evals.knowledge_update run --inputs evals/knowledge_update/runs/frozen --arm raw --tokenizer $tokenizer --output evals/knowledge_update/runs/raw
 python -B -m evals.knowledge_update run --inputs evals/knowledge_update/runs/frozen --claims evals/knowledge_update/runs/extracted/claims.jsonl --arm latest --tokenizer $tokenizer --output evals/knowledge_update/runs/latest
@@ -303,11 +375,10 @@ or answer session for the indicated stage. `measured` excludes rows without the
 stage field or the matching annotation. These labels describe the local
 exploratory classification, which used reference answers and evidence.
 
-The scorer imports the bundled, byte-identical `unified_judge.py` snapshot of the
-workspace's `unified-v1` prompt and strict parser, and verifies its archived SHA256
-(`57f16ac0ba97d1041d00fd73de3d48265f1305eea6de353394fa00ed1441be3d`). The original
-source was `实验/results/unified/unified-v1-20261104/code/judge_prompts.py`; it is
-unmodified. The method name is
+The scorer verifies the SHA-256 of [unified_judge.py](unified_judge.py)
+against the value in [protocol.py](protocol.py). This distribution replaces
+the two absolute source paths in the provenance metadata with relative paths.
+The unified-v1 prompts and parser are unchanged. The method name is
 not passed to the judge. It reports accuracy only for actual graded predictions,
 counts prepared/answered/graded separately, and preserves abstention cases. A
 prepared prompt has no accuracy. Paired wins compare common graded IDs and reject

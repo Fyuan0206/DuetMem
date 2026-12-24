@@ -87,7 +87,7 @@ class RecallStore:
     def search_events(self, bank_id, query, embedding, limit, **options):
         return ()
 
-    def search_evidence(self, bank_id, query, embedding, limit, *, as_of):
+    def search_evidence(self, bank_id, query, embedding, limit, *, as_of, roles=None):
         return list(self.hits[:limit])
 
 
@@ -322,7 +322,7 @@ class RecallTests(unittest.TestCase):
         hits = {anchors[0]: meeting, anchors[1]: workshop, question: general}
 
         class AnchoredStore(RecallStore):
-            def search_evidence(self, bank_id, query, embedding, limit, *, as_of):
+            def search_evidence(self, bank_id, query, embedding, limit, *, as_of, roles=None):
                 self.last_seen = as_of
                 return [hits[query]][:limit]
 
@@ -346,7 +346,7 @@ class RecallTests(unittest.TestCase):
         hits = {anchors[0]: (long, brief), anchors[1]: (workshop,), question: (distractor,)}
 
         class AnchoredStore(RecallStore):
-            def search_evidence(self, bank_id, query, embedding, limit, *, as_of):
+            def search_evidence(self, bank_id, query, embedding, limit, *, as_of, roles=None):
                 return hits[query][:limit]
 
         memory = DuetMem(AnchoredStore([], [], [long, brief, workshop, distractor]))
@@ -367,7 +367,7 @@ class RecallTests(unittest.TestCase):
         hits = {anchors[0]: (general,), anchors[1]: (general, workshop), question: (unrelated,)}
 
         class AnchoredStore(RecallStore):
-            def search_evidence(self, bank_id, query, embedding, limit, *, as_of):
+            def search_evidence(self, bank_id, query, embedding, limit, *, as_of, roles=None):
                 return hits[query][:limit]
 
         memory = DuetMem(AnchoredStore([], [], [general, workshop, unrelated]))
